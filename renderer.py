@@ -1927,14 +1927,18 @@ def _render_screen_hires(
         )
         draw.text((lx + lw - _text_width(draw, desc_txt, f.small), wy + 1), desc_txt, font=f.small, fill=th.muted)
 
-        today_lbl = "Today" if is_en else "Hôm nay"
+        hi_s = format_temp(weather_data.today_max, unit_norm, with_unit=False)
+        lo_s = format_temp(weather_data.today_min, unit_norm, with_unit=False)
+        hi_lo = f"H:{hi_s} L:{lo_s}" if is_en else f"C:{hi_s} T:{lo_s}"
         rain_lbl = "Rain" if is_en else "Mưa"
-        today_line = (
-            f"{today_lbl} {format_temp(weather_data.today_min, unit_norm, with_unit=False)}"
-            f"–{format_temp(weather_data.today_max, unit_norm, with_unit=False)}"
-            f" · {rain_lbl} {weather_data.today_rain_prob}%"
-        )
+        today_base = f"{hi_lo} · {rain_lbl} {weather_data.today_rain_prob}%"
+        if weather_data.current_wind > 0:
+            with_wind = f"{today_base} · {weather_data.current_wind}km/h"
+            today_line = with_wind if _text_width(draw, with_wind, f.small) <= lw else today_base
+        else:
+            today_line = today_base
         draw.text((lx, wy + 16), _truncate_text(draw, today_line, f.small, lw), font=f.small, fill=th.ink)
+        hits.append(HitRegion(lx, wy, lx + lw, wy + 31, "open_weather_today", None))
 
         if weather_data.weekly:
             days_7 = weather_data.weekly[:7]

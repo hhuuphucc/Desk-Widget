@@ -425,6 +425,7 @@ class TestESLWidget(unittest.TestCase):
         self.assertTrue(any(h.action == "select_date" and h.payload == date(2026, 11, 23) and h.y1 < 85 for h in scaled_hits))
         self.assertTrue(any(h.action == "next_month" for h in scaled_hits))
         self.assertTrue(any(h.action == "toggle_temp_unit" for h in scaled_hits))
+        self.assertTrue(any(h.action == "open_weather_today" for h in scaled_hits))
         self.assertEqual(sum(1 for h in scaled_hits if h.action == "select_weather_day"), 7)
         self.assertEqual({h.payload for h in scaled_hits if h.action == "inspect_system"}, {"ram", "cpu", "gpu"})
 
@@ -734,6 +735,402 @@ END:VCALENDAR
                         now=now,
                     )
                     self.assertEqual(vivid_card.size, (480, 224))
+
+    def test_weather_24h_parsing_and_interactive_charts(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import math
+        import weather_chart
+        from weather_client import (
+            aqi_accuracy_info,
+            detect_cams_domain,
+            haversine_km,
+            pressure_trend_label,
+            us_aqi_level_label,
+            uv_level_label,
+            visibility_level_label,
+            wind_dir_label,
+        )
+
+        self.assertAlmostEqual(haversine_km(21.0285, 105.8542, 21.0, 105.9), 5.7, places=1)
+        self.assertEqual(detect_cams_domain(52.52, 13.41), ("cams_europe", 11))
+        self.assertEqual(detect_cams_domain(21.0285, 105.8542), ("cams_global", 40))
+        self.assertEqual(us_aqi_level_label(35, "vi"), "Tốt")
+        self.assertEqual(us_aqi_level_label(101, "vi"), "Kém (nhạy cảm)")
+        self.assertEqual(us_aqi_level_label(165, "en"), "Unhealthy")
+        acc_vn = aqi_accuracy_info("cams_global", 5.7, day_offset=0, lang="vi")
+        self.assertEqual(acc_vn["resolution_km"], 40)
+        self.assertIn("5.7 km", acc_vn["caption_line"])
+        self.assertIn("~40 km", acc_vn["caption_line"])
+        self.assertIn("~70–80%", acc_vn["caption_line"])
+        acc_eu = aqi_accuracy_info("cams_europe", 4.2, day_offset=0, lang="en")
+        self.assertEqual(acc_eu["resolution_km"], 11)
+        self.assertIn("~80–85%", acc_eu["caption_line"])
+        acc_fut = aqi_accuracy_info("cams_global", None, day_offset=2, lang="en")
+        self.assertEqual(acc_fut["pct_range"], "~60–70%")
+
+        self.assertEqual(wind_dir_label(0, "vi"), "B")
+        self.assertEqual(wind_dir_label(45, "vi"), "ĐB")
+        self.assertEqual(wind_dir_label(90, "en"), "E")
+        self.assertEqual(wind_dir_label(225, "en"), "SW")
+        self.assertEqual(uv_level_label(1.2, "vi"), "Thấp")
+        self.assertEqual(uv_level_label(6.5, "en"), "High")
+        self.assertEqual(visibility_level_label(3.0, "vi"), "Hạn chế")
+        self.assertEqual(visibility_level_label(22.0, "en"), "Excellent")
+        self.assertEqual(pressure_trend_label(1.4, "vi"), "Đang tăng")
+        self.assertEqual(pressure_trend_label(-1.2, "en"), "Falling")
+        self.assertEqual(pressure_trend_label(0.2, "vi"), "Ổn định")
+
+        today_str = date.today().isoformat()
+        h_times = [f"{today_str}T{h:02d}:00" for h in range(24)]
+        mock_payload = {
+            "timezone": "Asia/Ho_Chi_Minh",
+            "current": {
+                "time": f"{today_str}T11:00",
+                "temperature_2m": 18.2,
+                "apparent_temperature": 17.1,
+                "dew_point_2m": 13.5,
+                "weather_code": 3,
+                "relative_humidity_2m": 72,
+                "wind_speed_10m": 11.4,
+                "wind_gusts_10m": 21.6,
+                "wind_direction_10m": 45,
+                "precipitation": 0.4,
+                "uv_index": 3.8,
+                "visibility": 14500.0,
+                "pressure_msl": 1019.4,
+            },
+            "hourly": {
+                "time": h_times,
+                "temperature_2m": [round(15.0 + 6.0 * max(0.0, math.sin((h - 5) * math.pi / 14.0)), 1) for h in range(24)],
+                "apparent_temperature": [round(14.0 + 5.5 * max(0.0, math.sin((h - 5) * math.pi / 14.0)), 1) for h in range(24)],
+                "dew_point_2m": [round(11.5 + 3.0 * max(0.0, math.sin((h - 5) * math.pi / 14.0)), 1) for h in range(24)],
+                "weather_code": [3 if h < 14 else 61 for h in range(24)],
+                "precipitation_probability": [10 if h < 14 else 70 for h in range(24)],
+                "precipitation": [0.0 if h < 14 else 1.8 for h in range(24)],
+                "wind_speed_10m": [8.0 + (h % 6) for h in range(24)],
+                "wind_gusts_10m": [14.0 + (h % 6) * 1.5 for h in range(24)],
+                "wind_direction_10m": [45 for _ in range(24)],
+                "relative_humidity_2m": [75 for _ in range(24)],
+                "uv_index": [round(5.0 * max(0.0, math.sin((h - 6) * math.pi / 12.0)), 1) if 6 <= h <= 18 else 0.0 for h in range(24)],
+                "visibility": [14000.0 if h < 14 else 6500.0 for h in range(24)],
+                "pressure_msl": [round(1018.0 + math.sin(h * math.pi / 12.0) * 2.5, 1) for h in range(24)],
+            },
+            "daily": {
+                "time": [today_str],
+                "temperature_2m_max": [21.0],
+                "temperature_2m_min": [14.2],
+                "weather_code": [3],
+                "precipitation_probability_max": [70],
+                "precipitation_sum": [18.0],
+                "wind_speed_10m_max": [16.0],
+                "uv_index_max": [4.5],
+            },
+        }
+        aq_mock_payload = {
+            "latitude": 21.0,
+            "longitude": 105.9,
+            "current": {
+                "time": f"{today_str}T11:00",
+                "us_aqi": 101,
+                "european_aqi": 51,
+                "pm2_5": 34.3,
+                "pm10": 34.8,
+                "nitrogen_dioxide": 20.2,
+                "ozone": 48.0,
+                "sulphur_dioxide": 35.6,
+                "carbon_monoxide": 963.0,
+                "us_aqi_pm2_5": 101,
+                "us_aqi_pm10": 33,
+                "us_aqi_nitrogen_dioxide": 10,
+                "us_aqi_ozone": 11,
+                "us_aqi_sulphur_dioxide": 19,
+                "us_aqi_carbon_monoxide": 8,
+            },
+            "hourly": {
+                "time": h_times,
+                "us_aqi": [147 - int(round(35 * max(0.0, math.sin(h * math.pi / 23.0)))) for h in range(24)],
+                "european_aqi": [50 + (h % 8) for h in range(24)],
+                "pm2_5": [round(38.0 - 10.0 * max(0.0, math.sin(h * math.pi / 23.0)), 1) for h in range(24)],
+                "pm10": [round(42.0 - 9.0 * max(0.0, math.sin(h * math.pi / 23.0)), 1) for h in range(24)],
+                "nitrogen_dioxide": [round(32.0 + (h % 5), 1) for h in range(24)],
+                "ozone": [round(54.0 + (h % 7), 1) for h in range(24)],
+                "sulphur_dioxide": [round(28.0 + (h % 4), 1) for h in range(24)],
+                "carbon_monoxide": [round(820.0 + h * 4.0, 1) for h in range(24)],
+                "us_aqi_pm2_5": [147 - int(round(35 * max(0.0, math.sin(h * math.pi / 23.0)))) for h in range(24)],
+                "us_aqi_pm10": [40 + (h % 8) for h in range(24)],
+                "us_aqi_nitrogen_dioxide": [16 + (h % 5) for h in range(24)],
+                "us_aqi_ozone": [18 + (h % 6) for h in range(24)],
+                "us_aqi_sulphur_dioxide": [14 + (h % 3) for h in range(24)],
+                "us_aqi_carbon_monoxide": [7 + (h % 2) for h in range(24)],
+            },
+        }
+
+        def _dual_mock_get(req_url, **kwargs):
+            m = MagicMock()
+            if "air-quality-api.open-meteo.com" in str(req_url):
+                m.json.return_value = aq_mock_payload
+            else:
+                m.json.return_value = mock_payload
+            return m
+
+        with patch("weather_client.requests.get", side_effect=_dual_mock_get):
+            wd = WeatherClient().get_weather("Hà Nội", 21.0285, 105.8542, force=True)
+
+        self.assertEqual(wd.current_temp, 18)
+        self.assertAlmostEqual(wd.current_temp_exact or 0.0, 18.2, places=1)
+        self.assertEqual(wd.current_feels_like, 17)
+        self.assertEqual(wd.current_wind_gust, 22)
+        self.assertEqual(wd.current_wind_dir, 45)
+        self.assertAlmostEqual(wd.current_precip_mm, 0.4, places=1)
+        self.assertAlmostEqual(wd.current_uv, 3.8, places=1)
+        self.assertAlmostEqual(wd.current_dew_point or 0.0, 13.5, places=1)
+        self.assertAlmostEqual(wd.current_visibility_km or 0.0, 14.5, places=1)
+        self.assertAlmostEqual(wd.current_pressure_hpa or 0.0, 1019.4, places=1)
+        self.assertEqual(wd.current_us_aqi, 101)
+        self.assertEqual(wd.current_eu_aqi, 51)
+        self.assertAlmostEqual(wd.current_pm2_5 or 0.0, 34.3, places=1)
+        self.assertAlmostEqual(wd.current_pm10 or 0.0, 34.8, places=1)
+        self.assertAlmostEqual(wd.current_so2 or 0.0, 35.6, places=1)
+        self.assertAlmostEqual(wd.current_co or 0.0, 963.0, places=1)
+        self.assertEqual(wd.current_us_aqi_pm2_5, 101)
+        self.assertEqual(wd.current_us_aqi_pm10, 33)
+        self.assertEqual(wd.current_us_aqi_no2, 10)
+        self.assertEqual(wd.current_us_aqi_ozone, 11)
+        self.assertEqual(wd.current_us_aqi_so2, 19)
+        self.assertEqual(wd.current_us_aqi_co, 8)
+        self.assertEqual(wd.aqi_domain, "cams_global")
+        self.assertEqual(wd.aqi_resolution_km, 40)
+        self.assertAlmostEqual(wd.aqi_grid_distance_km or 0.0, 5.7, places=1)
+        self.assertEqual(len(wd.weekly), 1)
+        fc_today = wd.weekly[0]
+        self.assertTrue(fc_today.has_aqi)
+        self.assertEqual(fc_today.aqi_max, 147)
+        self.assertEqual(len(fc_today.hourly_24h), 24)
+        self.assertEqual(fc_today.hourly_24h[0].us_aqi, 147)
+        self.assertEqual(fc_today.hourly_24h[0].us_aqi_pm2_5, 147)
+        self.assertAlmostEqual(fc_today.hourly_24h[0].co or 0.0, 820.0, places=1)
+        self.assertEqual(fc_today.hourly_24h[15].rain_mm, 1.8)
+        self.assertAlmostEqual(fc_today.hourly_24h[15].visibility_km, 6.5, places=1)
+
+        # Graceful degradation when AQI endpoint raises an error
+        def _aq_fail_get(req_url, **kwargs):
+            if "air-quality-api.open-meteo.com" in str(req_url):
+                raise RuntimeError("AQI offline")
+            m = MagicMock()
+            m.json.return_value = mock_payload
+            return m
+
+        with patch("weather_client.requests.get", side_effect=_aq_fail_get):
+            wd_no_aq = WeatherClient().get_weather("Hà Nội", 21.0285, 105.8542, force=True)
+        self.assertIsNone(wd_no_aq.current_us_aqi)
+        self.assertFalse(wd_no_aq.weekly[0].has_aqi)
+
+        # Partial mock payload omitting extended fields must degrade cleanly
+        partial_payload = {
+            "timezone": "Asia/Ho_Chi_Minh",
+            "current": {"time": f"{today_str}T11:00", "temperature_2m": 20.0, "weather_code": 0},
+            "hourly": {"time": h_times, "temperature_2m": [20.0] * 24, "weather_code": [0] * 24},
+            "daily": mock_payload["daily"],
+        }
+        mock_partial = MagicMock()
+        mock_partial.json.return_value = partial_payload
+        with patch("weather_client.requests.get", return_value=mock_partial):
+            wd_part = WeatherClient().get_weather("Hà Nội", 21.02, 105.85, force=True)
+        self.assertIsNone(wd_part.current_pressure_hpa)
+        self.assertEqual(wd_part.weekly[0].hourly_24h[12].pressure_hpa, 1013.0)
+
+        all_combos = (
+            ("temp", "actual"),
+            ("aqi", "us_aqi"),
+            ("aqi", "pm25"),
+            ("uv", "uv"),
+            ("wind", "speed"),
+            ("rain", "mm"),
+            ("humidity", "rh"),
+            ("humidity", "dew"),
+            ("visibility", "km"),
+            ("pressure", "hpa"),
+            ("pressure", "mmhg"),
+        )
+        for st in ("macos", "pixel", "xiaomi", "botanical", "serif", "sans"):
+            for dark in (True, False):
+                for metric, sub in all_combos:
+                    im, metrics = weather_chart.render_weather_chart_base(
+                        fc_today,
+                        metric=metric,
+                        sub_mode=sub,
+                        unit="C" if metric not in ("temp", "humidity") or not dark else "F",
+                        lang="vi",
+                        is_dark=dark,
+                        now_hour=11.0,
+                        style=st,
+                    )
+                    self.assertEqual(im.size, (430, 216))
+                    sp = weather_chart.sample_point_at_hour(metrics, 15.5)
+                    self.assertGreaterEqual(sp["x"], metrics.plot_x1)
+                    self.assertLessEqual(sp["x"], metrics.plot_x2)
+                    self.assertEqual(sp["time_str"], "15:30")
+                hero_st = weather_chart.render_hero_weather_icon("partly", size=32, is_dark=dark, style=st)
+                self.assertEqual(hero_st.size, (32, 32))
+
+        for mk in ("temp", "aqi", "uv", "wind", "rain", "humidity", "visibility", "pressure"):
+            m_ic = weather_chart.render_metric_icon(mk, size=18, color_hex="#FFFFFF", scale=4)
+            self.assertEqual(m_ic.size, (18, 18))
+            m_pill = weather_chart.render_metric_selector_pill(mk, width=50, height=26, radius=8, bg_hex="#2D323B", fg_hex="#FFFFFF", scale=4)
+            self.assertEqual(m_pill.size, (50, 26))
+
+        # Fallback synthesis when a DayForecast has no 24h points
+        sparse_fc = DayForecast(date.today(), "T5", 16, 25, 40, "partly", "Ít mây", rain_sum_mm=2.4, wind_max_kmh=14)
+        syn = weather_chart.build_fallback_24h(sparse_fc)
+        self.assertEqual(len(syn), 24)
+        hero_im = weather_chart.render_hero_weather_icon("rain", size=32, is_dark=True, style="sans")
+        self.assertEqual(hero_im.size, (32, 32))
+
+        # Sprite symmetry & spline mathematical guards
+        from PIL import Image
+
+        for dark_flag, outer_c, ring_c, core_c in (
+            (False, "#FFFFFF", "#2B6E90", "#FFFFFF"),
+            (True, "#1E222A", "#FFFFFF", "#4EA8F0"),
+        ):
+            dot_im = weather_chart.render_scrubber_dot(
+                size=25,
+                outer_hex=outer_c,
+                ring_hex=ring_c,
+                core_hex=core_c,
+                is_dark=dark_flag,
+                scale=4,
+            )
+            self.assertEqual(dot_im.size, (25, 25))
+            self.assertEqual(dot_im.mode, "RGBA")
+            self.assertEqual(
+                dot_im.tobytes(),
+                dot_im.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes(),
+                "Scrubber dot must be horizontally symmetric around exact center",
+            )
+            self.assertEqual(
+                dot_im.tobytes(),
+                dot_im.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes(),
+                "Scrubber dot must be vertically symmetric around exact center",
+            )
+
+        pill_im = weather_chart.render_rounded_pill(46, 18, 8, "#2B6E90", scale=4)
+        self.assertEqual(pill_im.size, (46, 18))
+        self.assertEqual(pill_im.mode, "RGBA")
+        self.assertEqual(pill_im.getpixel((0, 0))[3], 0)
+        self.assertEqual(pill_im.getpixel((23, 9))[3], 255)
+
+        # PCHIP non-negativity guard on sparse spike & natural cubic extrema preservation
+        spike_rain = [0.0] * 10 + [4.2, 6.0, 0.8] + [0.0] * 11
+        for k in range(230):
+            hf = k * 0.1
+            self.assertGreaterEqual(weather_chart.sample_series(spike_rain, hf, min_val=0.0, mode="pchip"), 0.0)
+        temp_raw = [18.0, 17.5, 17.0, 16.2, 15.8, 15.0, 15.0, 15.4, 16.8, 18.0, 18.2, 19.0, 19.5, 20.0, 20.0, 19.4, 18.5, 17.6, 16.9, 16.2, 15.8, 15.4, 15.1, 15.0]
+        smoothed = weather_chart._smooth_temp_knots(temp_raw)
+        self.assertEqual(min(smoothed), min(temp_raw))
+        self.assertEqual(max(smoothed), max(temp_raw))
+        self.assertEqual(smoothed[0], temp_raw[0])
+        self.assertEqual(smoothed[-1], temp_raw[-1])
+
+        # UV harmful time-window detection across Safe / Moderate / Very High tiers
+        from weather_client import HourlyPoint
+
+        def _uv_day_pts(peak_uv: float):
+            return [
+                HourlyPoint(
+                    h, f"{h:02d}:00", 20.0, 20.0, 0, "sun", "Quang đãng", 0, 0.0, 6.0,
+                    uv_index=round(peak_uv * max(0.0, math.sin((h - 6) * math.pi / 12.0)), 1) if 6 <= h <= 18 else 0.0,
+                )
+                for h in range(24)
+            ]
+
+        uv_safe = weather_chart.analyze_uv_harm_window(_uv_day_pts(2.0), lang="vi")
+        self.assertEqual(uv_safe["severity"], "safe")
+        self.assertIsNone(uv_safe["harm_range"])
+        self.assertEqual(uv_safe["window_str"], "")
+
+        uv_mod = weather_chart.analyze_uv_harm_window(_uv_day_pts(4.8), lang="vi")
+        self.assertEqual(uv_mod["severity"], "caution")
+        self.assertIsNotNone(uv_mod["caution_range"])
+        self.assertEqual(uv_mod["harm_range"], uv_mod["caution_range"])
+        self.assertIn("–", uv_mod["window_str"])
+
+        uv_hi = weather_chart.analyze_uv_harm_window(_uv_day_pts(9.5), lang="en")
+        self.assertEqual(uv_hi["severity"], "very_high")
+        self.assertIsNotNone(uv_hi["high_range"])
+        self.assertIsNotNone(uv_hi["caution_range"])
+        self.assertGreater(uv_hi["high_range"][0], uv_hi["caution_range"][0])
+        self.assertLess(uv_hi["high_range"][1], uv_hi["caution_range"][1])
+        self.assertEqual(weather_chart.uv_advice_for_value(11.5, "vi")[0], "extreme")
+
+        # AQI harmful interval analysis across Safe / Sensitive / Unhealthy and empty guard
+        self.assertIsNone(weather_chart.analyze_aqi_harm_window(weather_chart.build_fallback_24h(sparse_fc))["harm_range"])
+
+        def _aqi_day_pts(peak_us: int, peak_pm: float):
+            return [
+                HourlyPoint(
+                    h, f"{h:02d}:00", 20.0, 20.0, 2, "partly", "Ít mây", 10, 0.0, 6.0,
+                    us_aqi=int(round(peak_us * (0.4 + 0.6 * max(0.0, math.sin((h - 3) * math.pi / 18.0))))),
+                    pm2_5=round(peak_pm * (0.35 + 0.65 * max(0.0, math.sin((h - 3) * math.pi / 18.0))), 1),
+                )
+                for h in range(24)
+            ]
+
+        aq_safe = weather_chart.analyze_aqi_harm_window(_aqi_day_pts(45, 11.0), sub_mode="us_aqi")
+        self.assertIsNone(aq_safe["harm_range"])
+        aq_mod = weather_chart.analyze_aqi_harm_window(_aqi_day_pts(130, 42.0), sub_mode="us_aqi")
+        self.assertFalse(aq_mod["is_high"])
+        self.assertIsNotNone(aq_mod["caution_range"])
+        aq_hi = weather_chart.analyze_aqi_harm_window(_aqi_day_pts(185, 72.0), sub_mode="pm25")
+        self.assertTrue(aq_hi["is_high"])
+        self.assertIsNotNone(aq_hi["high_range"])
+
+        # AQI health advisory across all 6 tiers, single/multi culprits, fallback estimation, and safe+window
+        base_polls = {
+            "pm2_5": (53.3, 159),
+            "pm10": (53.9, 57),
+            "no2": (45.5, 22),
+            "o3": (24.0, 18),
+            "so2": (61.5, 34),
+            "co": (895.0, 10),
+        }
+        adv_un = weather_chart.aqi_health_advisory(159, base_polls, lang="vi")
+        self.assertEqual(adv_un["severity"], "unhealthy")
+        self.assertTrue(adv_un["is_harmful"])
+        self.assertEqual(adv_un["dominant_keys"], ["pm2_5"])
+        self.assertIn("PM2.5", adv_un["culprits_line"])
+
+        multi_polls = {
+            "pm2_5": (62.0, 156),
+            "pm10": (180.0, 113),
+            "o3": (150.0, 122),
+            "no2": (20.0, 10),
+            "so2": (15.0, 8),
+            "co": (1200.0, 12),
+        }
+        adv_multi = weather_chart.aqi_health_advisory(156, multi_polls, lang="en")
+        self.assertEqual(adv_multi["dominant_keys"], ["pm2_5", "o3", "pm10"])
+        self.assertIn("+1", adv_multi["culprits_line"])
+        self.assertIn("O₃", adv_multi["culprits_line"])
+
+        # Fallback concentration-to-AQI estimation when sub-indices are omitted
+        adv_est = weather_chart.aqi_health_advisory(125, {"pm2_5": (44.0, None), "co": (1500.0, None)}, lang="vi")
+        self.assertEqual(adv_est["severity"], "sensitive")
+        self.assertEqual(adv_est["dominant_keys"], ["pm2_5"])
+
+        for val_chk, exp_sev in (
+            (30, "good"),
+            (75, "moderate"),
+            (120, "sensitive"),
+            (175, "unhealthy"),
+            (240, "very_unhealthy"),
+            (350, "hazardous"),
+        ):
+            self.assertEqual(weather_chart.aqi_health_advisory(val_chk, base_polls, lang="en")["severity"], exp_sev)
+
+        adv_win = weather_chart.aqi_health_advisory(42, {"pm2_5": (10.0, 42)}, lang="vi", harm_window_str="07:00–14:00")
+        self.assertFalse(adv_win["is_harmful"])
+        self.assertIn("07:00–14:00", adv_win["banner_title"])
 
 
 if __name__ == "__main__":

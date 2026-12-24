@@ -9,6 +9,7 @@ import plistlib
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import quote
@@ -145,16 +146,35 @@ from updater import (
 
 __copyright__ = APP_COPYRIGHT
 __license__ = APP_LICENSE
+from weather_chart import (
+    analyze_aqi_harm_window,
+    analyze_uv_harm_window,
+    aqi_health_advisory,
+    render_hero_weather_icon,
+    render_metric_icon,
+    render_metric_selector_pill,
+    render_rounded_pill,
+    render_scrubber_dot,
+    render_weather_chart_base,
+    sample_point_at_hour,
+    uv_advice_for_value,
+)
 from weather_client import (
     WORLD_TIMEZONES,
     DayForecast,
     WeatherClient,
     WeatherData,
+    aqi_accuracy_info,
     day_abbr_for_lang,
     format_city_name,
     geocode_city,
     geocode_city_with_tz,
+    pressure_trend_label,
+    us_aqi_level_label,
+    uv_level_label,
+    visibility_level_label,
     weather_desc_for_lang,
+    wind_dir_label,
 )
 
 
@@ -222,7 +242,7 @@ DEFAULT_CONFIG = {
         "city": "Hà Nội",
         "latitude": 21.0184,
         "longitude": 105.8461,
-        "cache_minutes": 15,
+        "cache_minutes": 5,
     },
 }
 
@@ -800,6 +820,18 @@ class ESLDeskWidget:
         self._apply_image(img)
         if not self.cfg.get("always_on_top", False):
             self.root.after(20, self._apply_z_order)
+        if (
+            self._detail_win is not None
+            and self._detail_win.winfo_exists()
+            and self._detail_key is not None
+            and self._detail_key[0] == "weather"
+            and getattr(self._detail_win, "_popup_style_key", None) != (th.style, th.is_dark)
+            and self._last_weather is not None
+        ):
+            target_d = self._detail_key[1]
+            fc_match = next((d for d in self._last_weather.weekly if d.date_obj == target_d), None)
+            if fc_match is not None:
+                self.root.after(10, lambda df=fc_match: self._open_weather_detail_popup(df))
 
     @staticmethod
     def _stats_sig(stats: SystemStats | None) -> tuple | None:
@@ -921,6 +953,37 @@ class ESLDeskWidget:
                 )
             self._redraw_from_state()
             self._open_day_detail_popup(clicked)
+        elif hit.action == "open_weather_today" and self._last_weather is not None:
+            today_d = self._active_now().date()
+            w = self._last_weather
+            fc_today = next((d for d in w.weekly if d.date_obj == today_d), None)
+            if fc_today is None and w.weekly:
+                fc_today = w.weekly[0]
+            if fc_today is None:
+                fc_today = DayForecast(
+                    date_obj=today_d,
+                    weekday="",
+                    temp_min=w.today_min,
+                    temp_max=w.today_max,
+                    rain_prob=w.today_rain_prob,
+                    icon=w.current_icon,
+                    desc=w.current_desc,
+                    wind_max_kmh=w.current_wind,
+                    weather_code=w.current_code,
+                )
+            if (
+                self._detail_win is not None
+                and self._detail_win.winfo_exists()
+                and self._detail_key == ("weather", fc_today.date_obj)
+            ):
+                self._close_detail_popup()
+                self.selected_weather_date = None
+                self._redraw_from_state()
+                return
+            self.selected_date = None
+            self.selected_weather_date = fc_today.date_obj
+            self._redraw_from_state()
+            self._open_weather_detail_popup(fc_today)
         elif hit.action == "select_weather_day" and isinstance(hit.payload, DayForecast):
             fc: DayForecast = hit.payload
             if (
@@ -1126,81 +1189,1215 @@ class ESLDeskWidget:
         self._reveal_popup_window(win)
 
     def _open_weather_detail_popup(self, fc: DayForecast) -> None:
+        self._close_detail_popup()
         th = self._active_theme
+        p = self._dialog_palette(style_override=th.style, theme_override="dark" if th.is_dark else "light")
+        st = "sans" if th.style in ("esl", "sans") else th.style
         lang = self._lang()
         is_en = lang == "en"
+        unit = "F" if str(self.cfg.get("temp_unit", "C")).strip().upper() == "F" else "C"
         city = format_city_name(self._last_weather.city if self._last_weather else "", lang)
         wd_disp = day_abbr_for_lang(fc.date_obj, fc.weekday, lang)
-        desc_disp = weather_desc_for_lang(fc.weather_code, fc.desc, lang)
         w_title_pfx = "Weather" if is_en else "Thời tiết"
-        win = self._create_popup_window(
-            f"{w_title_pfx} {city} — {wd_disp} {fc.date_obj.strftime('%d/%m/%Y')}", 350, 260
-        )
+
+        style_radii = {
+            "pixel": (12, 10, 12),
+            "xiaomi": (10, 9, 10),
+            "macos": (8, 7, 9),
+            "botanical": (7, 6, 7),
+            "serif": (5, 4, 5),
+            "sans": (3, 2, 3),
+        }
+        pill_r, day_r, seg_r = style_radii.get(st, (8, 7, 8))
+        hdr_font_fam = "Palatino Linotype" if st in ("serif", "botanical") else "Segoe UI"
+
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        self._detail_win = win
         self._detail_key = ("weather", fc.date_obj)
+        win.title(f"{w_title_pfx} {city} — {wd_disp} {fc.date_obj.strftime('%d/%m/%Y')}")
+        win.configure(bg=p.shell, highlightbackground=p.border, highlightthickness=1)
+        win.resizable(False, False)
+        _set_window_icon(win, _active_icon_path(self.cfg))
+        win.bind("<Escape>", lambda _e: self._close_detail_popup())
+        win._is_dragging = False  # type: ignore[attr-defined]
+        win._popup_style_key = (th.style, th.is_dark)  # type: ignore[attr-defined]
 
-        header = tk.Frame(win, bg=th.paper, padx=12, pady=8)
-        header.pack(fill="x")
-        tk.Label(
-            header,
-            text=f"{city} · {wd_disp} {fc.date_obj.strftime('%d/%m')}",
-            font=("Segoe UI", 11, "bold"),
-            fg=th.accent,
-            bg=th.paper,
-        ).pack(side="left")
-        tk.Label(
-            header,
-            text=desc_disp,
-            font=("Segoe UI", 10, "bold"),
-            fg=th.ink,
-            bg=th.paper,
-        ).pack(side="right")
+        def _now_hour_for(day_fc: DayForecast) -> float | None:
+            now_dt = self._active_now()
+            if day_fc.date_obj != now_dt.date():
+                return None
+            return now_dt.hour + now_dt.minute / 60.0
 
-        tk.Frame(win, bg=th.ink, height=1).pack(fill="x", padx=12)
+        def _default_hour_for(day_fc: DayForecast) -> float:
+            nh = _now_hour_for(day_fc)
+            return nh if nh is not None else 12.0
 
-        body = tk.Text(
-            win,
-            wrap="word",
-            bg=th.paper,
-            fg=th.ink,
-            font=("Segoe UI", 10),
-            bd=0,
-            padx=12,
-            pady=8,
-            highlightthickness=0,
+        valid_metrics = ("temp", "aqi", "uv", "wind", "rain", "humidity", "visibility", "pressure")
+        default_subs = {
+            "temp": "actual",
+            "aqi": "us_aqi",
+            "uv": "uv",
+            "wind": "speed",
+            "rain": "mm",
+            "humidity": "rh",
+            "visibility": "km",
+            "pressure": "hpa",
+        }
+        prev_prefs = getattr(self, "_weather_popup_prefs", None) or {}
+        saved_subs = dict(default_subs)
+        saved_subs.update(dict(prev_prefs.get("sub_by_metric") or {}))
+        state: dict[str, Any] = {
+            "fc": fc,
+            "metric": str(prev_prefs.get("metric") or "temp"),
+            "sub_by_metric": saved_subs,
+            "hour_f": _default_hour_for(fc),
+            "metrics_obj": None,
+            "hero_icon_key": None,
+        }
+        if state["metric"] not in valid_metrics:
+            state["metric"] = "temp"
+
+        def _save_popup_prefs() -> None:
+            self._weather_popup_prefs = {
+                "metric": state["metric"],
+                "sub_by_metric": dict(state["sub_by_metric"]),
+            }
+
+        shell_pad = tk.Frame(win, bg=p.shell)
+        shell_pad.pack(fill="both", expand=True, padx=10, pady=10)
+        card = tk.Frame(
+            shell_pad,
+            bg=p.card,
+            highlightbackground=p.border,
+            highlightthickness=1,
         )
-        body.pack(fill="both", expand=True)
-        body.tag_configure("k", font=("Segoe UI", 10, "bold"), foreground=th.ink)
-        body.tag_configure("r", font=("Segoe UI", 10, "bold"), foreground=th.accent)
-        body.tag_configure("m", font=("Segoe UI", 9), foreground=th.muted)
+        card.pack(fill="both", expand=True)
+        outer = tk.Frame(card, bg=p.card)
+        outer.pack(fill="both", expand=True, padx=14, pady=12)
 
-        unit = str(self.cfg.get("temp_unit", "C")).upper()
-        body.insert("end", "Temperature: " if is_en else "Nhiệt độ: ", "k")
-        body.insert("end", f"{format_temp(fc.temp_min, unit)} – {format_temp(fc.temp_max, unit)}\n", "r")
-        body.insert("end", "Rain chance: " if is_en else "Khả năng mưa: ", "k")
-        rain_desc = f"{fc.rain_prob}%  (~{fc.rain_sum_mm} mm)\n" if is_en else f"{fc.rain_prob}%  (lượng mưa ~{fc.rain_sum_mm} mm)\n"
-        body.insert("end", rain_desc, "m")
-        body.insert("end", "Max wind: " if is_en else "Gió tối đa: ", "k")
-        body.insert("end", f"{fc.wind_max_kmh} km/h   ·   ", "m")
-        body.insert("end", "UV Index: " if is_en else "Chỉ số UV: ", "k")
-        body.insert("end", f"{fc.uv_max}\n", "m")
+        # 1. Header row (City + Date | Refresh ↻ & °C/°F pills)
+        hdr = tk.Frame(outer, bg=p.card)
+        hdr.pack(fill="x", pady=(0, 8))
+        lbl_hdr_title = tk.Label(
+            hdr,
+            text="",
+            font=(hdr_font_fam, 11, "bold"),
+            fg=p.accent,
+            bg=p.card,
+            anchor="w",
+        )
+        lbl_hdr_title.pack(side="left", fill="x", expand=True)
 
-        if fc.date_obj == self._active_now().date() and self._last_weather:
-            cur_line = (
-                f"Now: {format_temp(self._last_weather.current_temp, unit)} · Humidity {self._last_weather.current_humidity}% · Wind {self._last_weather.current_wind} km/h\n"
-                if is_en
-                else f"Hiện tại: {format_temp(self._last_weather.current_temp, unit)} · Độ ẩm {self._last_weather.current_humidity}% · Gió {self._last_weather.current_wind} km/h\n"
+        hdr_btns = tk.Frame(hdr, bg=p.card)
+        hdr_btns.pack(side="right")
+
+        def _toggle_unit_inplace() -> None:
+            cur_u = "F" if str(self.cfg.get("temp_unit", "C")).strip().upper() == "F" else "C"
+            new_u = "C" if cur_u == "F" else "F"
+            self.cfg["temp_unit"] = new_u
+            if hasattr(self, "var_temp_unit"):
+                self.var_temp_unit.set(new_u)
+            save_config(self.cfg)
+            self._redraw_from_state()
+            _rebuild_chart_and_controls()
+
+        def _force_refresh_weather() -> None:
+            btn_ref.configure(text="...")
+            self.trigger_refresh(force_weather=True)
+
+        btn_unit = make_pill_button(
+            hdr_btns,
+            f"°{unit}",
+            _toggle_unit_inplace,
+            bg=p.field,
+            fg=p.ink,
+            hover_bg=p.field_hover,
+            parent_bg=p.card,
+            pad_x=10,
+            height=28,
+            radius=pill_r,
+            font=("Segoe UI", 9, "bold"),
+        )
+        btn_unit.configure(padx=0, pady=0)
+        btn_unit.pack(side="right")
+
+        btn_h_px = int(btn_unit._pill_refs[0].height())  # type: ignore[attr-defined]
+        btn_m_w_px = max(50, btn_h_px + 22)
+        state["btn_m_w_px"] = btn_m_w_px
+        state["btn_m_h_px"] = btn_h_px
+
+        btn_metric_menu = tk.Label(
+            hdr_btns,
+            text="",
+            bg=p.card,
+            bd=0,
+            padx=0,
+            pady=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        btn_metric_menu.pack(side="right", padx=(0, 6))
+
+        btn_ref = make_pill_button(
+            hdr_btns,
+            "↻",
+            _force_refresh_weather,
+            bg=p.field,
+            fg=p.ink,
+            hover_bg=p.field_hover,
+            parent_bg=p.card,
+            pad_x=10,
+            height=28,
+            radius=pill_r,
+            font=("Segoe UI", 9, "bold"),
+        )
+        btn_ref.configure(padx=0, pady=0)
+        btn_ref.pack(side="right", padx=(0, 6))
+
+        metric_menu_ref: list[tk.Toplevel | None] = [None]
+        last_menu_closed_at = [0.0]
+
+        def _close_metric_menu(from_focus_out: bool = False) -> None:
+            mw_cur = metric_menu_ref[0]
+            if mw_cur is not None:
+                metric_menu_ref[0] = None
+                if from_focus_out:
+                    last_menu_closed_at[0] = time.monotonic()
+                try:
+                    if mw_cur.winfo_exists():
+                        mw_cur.destroy()
+                except Exception:
+                    pass
+
+        win.bind("<Destroy>", lambda e: _close_metric_menu() if e.widget is win else None, add="+")
+
+        def _refresh_metric_btn_images() -> None:
+            mk = state["metric"]
+            mw_px = state["btn_m_w_px"]
+            mh_px = state["btn_m_h_px"]
+            im_i = ImageTk.PhotoImage(
+                render_metric_selector_pill(
+                    mk, width=mw_px, height=mh_px, radius=pill_r, bg_hex=p.field, fg_hex=p.ink, scale=4
+                ),
+                master=win,
             )
-            body.insert("end", cur_line, "m")
+            im_h = ImageTk.PhotoImage(
+                render_metric_selector_pill(
+                    mk, width=mw_px, height=mh_px, radius=pill_r, bg_hex=p.field_hover, fg_hex=p.ink, scale=4
+                ),
+                master=win,
+            )
+            btn_metric_menu._pill_refs = (im_i, im_h)  # type: ignore[attr-defined]
+            btn_metric_menu.configure(image=im_i)
 
-        if fc.hourly_slots:
-            body.insert("end", "\nHourly forecast:\n" if is_en else "\nTheo khung giờ trong ngày:\n", "k")
-            for idx_h, (hr, temp_h, desc_h, rain_h) in enumerate(fc.hourly_slots):
-                hc = fc.hourly_codes[idx_h] if idx_h < len(fc.hourly_codes) else -1
-                d_h = weather_desc_for_lang(hc, desc_h, lang)
-                rain_w = "rain" if is_en else "mưa"
-                body.insert("end", f"  • {hr}   {format_temp(temp_h, unit)}   {d_h}   ({rain_w} {rain_h}%)\n", "m")
+        def _open_metric_menu(_e=None) -> None:
+            if metric_menu_ref[0] is not None and metric_menu_ref[0].winfo_exists():
+                _close_metric_menu()
+                return
+            if (time.monotonic() - last_menu_closed_at[0]) < 0.22:
+                return
 
-        body.configure(state="disabled")
+            menu_defs = (
+                ("temp", "Weather Conditions" if is_en else "Điều kiện thời tiết", "Temperature · Feels Like" if is_en else "Nhiệt độ · Cảm nhận"),
+                ("aqi", "Air Quality" if is_en else "Chất lượng không khí", ""),
+                ("uv", "UV Index" if is_en else "Chỉ số UV", ""),
+                ("wind", "Wind" if is_en else "Gió", ""),
+                ("rain", "Precipitation" if is_en else "Lượng mưa", ""),
+                ("humidity", "Humidity" if is_en else "Độ ẩm", ""),
+                ("visibility", "Visibility" if is_en else "Tầm nhìn", ""),
+                ("pressure", "Pressure" if is_en else "Áp suất", ""),
+            )
+
+            pop = tk.Toplevel(win)
+            pop.withdraw()
+            pop.overrideredirect(True)
+            pop.configure(bg=p.border, padx=1, pady=1)
+            metric_menu_ref[0] = pop
+
+            box = tk.Frame(pop, bg=p.card, pady=5)
+            box.pack(fill="both", expand=True)
+            pop._icon_refs = []  # type: ignore[attr-defined]
+
+            def _pick_metric_from_menu(mk_sel: str) -> None:
+                _close_metric_menu()
+                _switch_metric(mk_sel)
+
+            for idx_m, (mk_item, m_title, m_sub) in enumerate(menu_defs):
+                is_sel_m = mk_item == state["metric"]
+                r_bg = p.tonal_bg if is_sel_m else p.card
+                r_fg = p.tonal_fg if is_sel_m else p.ink
+                row_f = tk.Frame(box, bg=r_bg, padx=10, pady=6, cursor="hand2")
+                row_f.pack(fill="x")
+
+                chk_l = tk.Label(
+                    row_f,
+                    text="✓" if is_sel_m else "",
+                    width=2,
+                    font=("Segoe UI", 10, "bold"),
+                    fg=p.accent if not is_sel_m else p.tonal_fg,
+                    bg=r_bg,
+                    anchor="center",
+                    cursor="hand2",
+                )
+                chk_l.pack(side="left", padx=(0, 4))
+
+                ic_im = render_metric_icon(mk_item, size=18, color_hex=r_fg, scale=4)
+                ic_tk = ImageTk.PhotoImage(ic_im, master=pop)
+                pop._icon_refs.append(ic_tk)  # type: ignore[attr-defined]
+                ic_l = tk.Label(row_f, image=ic_tk, bg=r_bg, bd=0, cursor="hand2")
+                ic_l.pack(side="left", padx=(0, 10))
+
+                txt_f = tk.Frame(row_f, bg=r_bg, cursor="hand2")
+                txt_f.pack(side="left", fill="x", expand=True)
+                t_l = tk.Label(
+                    txt_f,
+                    text=m_title,
+                    font=("Segoe UI", 10, "bold" if is_sel_m else "normal"),
+                    fg=r_fg,
+                    bg=r_bg,
+                    anchor="w",
+                    cursor="hand2",
+                )
+                t_l.pack(anchor="w")
+                sub_l: tk.Label | None = None
+                if m_sub:
+                    sub_l = tk.Label(
+                        txt_f,
+                        text=m_sub,
+                        font=("Segoe UI", 8),
+                        fg=p.tonal_fg if is_sel_m else p.muted,
+                        bg=r_bg,
+                        anchor="w",
+                        cursor="hand2",
+                    )
+                    sub_l.pack(anchor="w")
+
+                row_parts = [row_f, chk_l, ic_l, txt_f, t_l] + ([sub_l] if sub_l is not None else [])
+                for wp in row_parts:
+                    wp.bind("<Button-1>", lambda _ev, mk_s=mk_item: _pick_metric_from_menu(mk_s))
+                    if not is_sel_m:
+                        wp.bind(
+                            "<Enter>",
+                            lambda _ev, parts=row_parts, hb=p.field: [x.configure(bg=hb) for x in parts],
+                        )
+                        wp.bind(
+                            "<Leave>",
+                            lambda _ev, parts=row_parts, ib=r_bg: [x.configure(bg=ib) for x in parts],
+                        )
+
+                if idx_m == 0:
+                    tk.Frame(box, bg=p.divider, height=1).pack(fill="x", padx=10, pady=4)
+
+            pop.update_idletasks()
+            mw = max(218, pop.winfo_reqwidth())
+            mh = pop.winfo_reqheight()
+            sw_s, sh_s = pop.winfo_screenwidth(), pop.winfo_screenheight()
+            bx_right = btn_metric_menu.winfo_rootx() + btn_metric_menu.winfo_width()
+            px = max(8, min(sw_s - mw - 8, bx_right - mw))
+            py = btn_metric_menu.winfo_rooty() + btn_metric_menu.winfo_height() + 4
+            if py + mh > sh_s - 12:
+                py = max(8, btn_metric_menu.winfo_rooty() - mh - 4)
+            pop.geometry(f"{mw}x{mh}+{px}+{py}")
+            pop.bind("<Escape>", lambda _ev: _close_metric_menu())
+
+            def _check_focus(_ev=None) -> None:
+                def _do_close() -> None:
+                    try:
+                        if not pop.winfo_exists():
+                            return
+                        foc = pop.focus_get()
+                        if foc is not None and foc.winfo_toplevel() is pop:
+                            return
+                    except Exception:
+                        pass
+                    _close_metric_menu(from_focus_out=True)
+
+                pop.after(60, _do_close)
+
+            pop.bind("<FocusOut>", _check_focus)
+            pop.deiconify()
+            pop.lift()
+            pop.focus_set()
+
+        btn_metric_menu.bind(
+            "<Enter>",
+            lambda _ev: btn_metric_menu.configure(image=btn_metric_menu._pill_refs[1]) if hasattr(btn_metric_menu, "_pill_refs") else None,
+        )
+        btn_metric_menu.bind(
+            "<Leave>",
+            lambda _ev: btn_metric_menu.configure(image=btn_metric_menu._pill_refs[0]) if hasattr(btn_metric_menu, "_pill_refs") else None,
+        )
+        btn_metric_menu.bind("<Button-1>", _open_metric_menu)
+        _refresh_metric_btn_images()
+
+        # 2. Compact 7-day strip (click any day to view its 24h chart in-place)
+        day_pills: list[tuple[date, tk.Label]] = []
+        weekly = list(self._last_weather.weekly[:7]) if (self._last_weather and self._last_weather.weekly) else []
+        if weekly:
+            day_bar = tk.Frame(outer, bg=p.card)
+            day_bar.pack(fill="x", pady=(0, 8))
+            for d_item in weekly:
+                d_wd = day_abbr_for_lang(d_item.date_obj, d_item.weekday, lang)
+                d_txt = f"{d_wd} {d_item.date_obj.day}"
+                is_sel_d = d_item.date_obj == fc.date_obj
+                p_lbl = make_pill_button(
+                    day_bar,
+                    d_txt,
+                    lambda df=d_item: _select_day(df),
+                    bg=p.accent if is_sel_d else p.field,
+                    fg=p.accent_fg if is_sel_d else p.ink,
+                    hover_bg=p.accent_hover if is_sel_d else p.field_hover,
+                    parent_bg=p.card,
+                    pad_x=8,
+                    height=24,
+                    radius=day_r,
+                    font=("Segoe UI", 8, "bold"),
+                )
+                p_lbl.pack(side="left", padx=(0, 4))
+                day_pills.append((d_item.date_obj, p_lbl))
+
+        tk.Frame(outer, bg=p.divider, height=1).pack(fill="x", pady=(0, 8))
+
+        # 4. Hero reading block (updates dynamically while dragging chart scrubber)
+        hero_row = tk.Frame(outer, bg=p.card)
+        hero_row.pack(fill="x")
+        hero_top = tk.Frame(hero_row, bg=p.card)
+        hero_top.pack(fill="x")
+
+        hero_val_row = tk.Frame(hero_top, bg=p.card)
+        hero_val_row.pack(side="left", anchor="w")
+        lbl_hero_val = tk.Label(
+            hero_val_row,
+            text="--",
+            font=(hdr_font_fam, 24, "bold"),
+            fg=p.ink,
+            bg=p.card,
+        )
+        lbl_hero_val.pack(side="left")
+        lbl_hero_icon = tk.Label(hero_val_row, bg=p.card, bd=0)
+        lbl_hero_icon.pack(side="left", padx=(8, 0))
+
+        hero_right = tk.Frame(hero_top, bg=p.card)
+        hero_right.pack(side="right", anchor="n")
+        lbl_time_status = tk.Label(
+            hero_right,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            fg=p.accent,
+            bg=p.card,
+            anchor="e",
+        )
+        lbl_time_status.pack(anchor="e")
+
+        reset_wrap = tk.Frame(hero_right, bg=p.card)
+        reset_wrap.pack(anchor="e", pady=(4, 0))
+        btn_reset_now = make_pill_button(
+            reset_wrap,
+            "Now" if is_en else "Về hiện tại",
+            lambda: _snap_to_default(),
+            bg=p.tonal_bg,
+            fg=p.tonal_fg,
+            hover_bg=p.tonal_hover,
+            parent_bg=p.card,
+            pad_x=10,
+            height=22,
+            radius=day_r,
+            font=("Segoe UI", 8, "bold"),
+        )
+
+        lbl_hero_sub = tk.Label(
+            hero_row,
+            text="",
+            font=("Segoe UI", 9),
+            fg=p.muted,
+            bg=p.card,
+            anchor="w",
+            justify="left",
+            wraplength=426,
+        )
+        lbl_hero_sub.pack(anchor="w", fill="x", pady=(1, 0))
+
+        # 5. Interactive Style-Harmonized Canvas Chart (430x216 logical px)
+        chart_w, chart_h = 430, 216
+        chart_canvas = tk.Canvas(
+            outer,
+            width=chart_w,
+            height=chart_h,
+            bg=p.card,
+            highlightthickness=0,
+            bd=0,
+            cursor="sb_h_double_arrow",
+        )
+        chart_canvas.pack(pady=(6, 8))
+
+        # 6. Bottom Segmented Pill Toggle harmonized per style & light/dark mode
+        seg_track_bg = p.field
+        if st in ("sans", "xiaomi"):
+            seg_active_bg, seg_active_fg = p.accent, p.accent_fg
+        elif p.is_dark:
+            seg_active_bg, seg_active_fg = p.tonal_bg, p.tonal_fg
+        else:
+            seg_active_bg, seg_active_fg = p.card, p.ink
+        seg_idle_fg = p.muted
+
+        seg_holder = tk.Frame(outer, bg=p.card)
+        seg_holder.pack(fill="x", pady=(0, 4))
+        seg_box = tk.Frame(
+            seg_holder,
+            bg=seg_track_bg,
+            highlightbackground=p.border if st in ("sans", "serif") else seg_track_bg,
+            highlightthickness=1,
+        )
+        seg_box.pack(fill="x", ipadx=3, ipady=3)
+        seg_box.columnconfigure(0, weight=1, uniform="seg")
+        seg_box.columnconfigure(1, weight=1, uniform="seg")
+
+        seg_lbls: list[tk.Label] = []
+        for col_i in (0, 1):
+            sl = tk.Label(
+                seg_box,
+                text="",
+                font=("Segoe UI", 9, "bold"),
+                bg=seg_track_bg,
+                fg=seg_idle_fg,
+                pady=5,
+                cursor="hand2",
+                anchor="center",
+            )
+            sl.grid(row=0, column=col_i, sticky="ew", padx=2)
+            seg_lbls.append(sl)
+        seg_lbls[0].update_idletasks()
+        seg_box.grid_rowconfigure(0, minsize=max(28, int(seg_lbls[0].winfo_reqheight())))
+
+        aqi_alert_holder = tk.Frame(outer, bg=p.card)
+        aqi_alert_box = tk.Frame(
+            aqi_alert_holder,
+            bg=p.field,
+            highlightbackground=p.border,
+            highlightthickness=1,
+        )
+        aqi_alert_box.pack(fill="x")
+        lbl_aqi_warn = tk.Label(
+            aqi_alert_box,
+            text="",
+            font=("Segoe UI", 8, "bold"),
+            fg=p.ink,
+            bg=p.field,
+            anchor="w",
+            justify="left",
+            wraplength=412,
+        )
+        lbl_aqi_warn.pack(fill="x", padx=8, pady=(4, 1))
+        lbl_aqi_culprit = tk.Label(
+            aqi_alert_box,
+            text="",
+            font=("Segoe UI", 8),
+            fg=p.muted,
+            bg=p.field,
+            anchor="w",
+            justify="left",
+            wraplength=412,
+        )
+        lbl_aqi_culprit.pack(fill="x", padx=8, pady=(0, 4))
+
+        lbl_caption = tk.Label(
+            outer,
+            text="",
+            font=("Segoe UI", 9),
+            fg=p.muted,
+            bg=p.card,
+            anchor="w",
+            justify="left",
+            wraplength=426,
+        )
+        lbl_caption.pack(fill="x", pady=(4, 0))
+
+        # Helpers to update pills, canvas scrubber, hero reading, and segmented toggle cleanly
+        def _style_pill_widget(lbl_w: tk.Label, active: bool, w_pad: int = 8, h_px: int = 24, rad: int = 7) -> None:
+            txt_s = str(lbl_w.cget("text"))
+            f_spec = lbl_w.cget("font")
+            from tkinter import font as _tkf
+
+            f_o = _tkf.Font(root=win, font=f_spec)
+            pw = max(h_px, f_o.measure(txt_s) + w_pad * 2)
+            bg_c = p.accent if active else p.field
+            hv_c = p.accent_hover if active else p.field_hover
+            fg_c = p.accent_fg if active else p.ink
+            im_i = make_rounded_rect_photo(lbl_w.master, pw, h_px, rad, bg_c)
+            im_h = make_rounded_rect_photo(lbl_w.master, pw, h_px, rad, hv_c)
+            lbl_w._pill_refs = (im_i, im_h)  # type: ignore[attr-defined]
+            lbl_w.configure(image=im_i, fg=fg_c)
+
+        def _update_scrubber_and_hero(hour_f: float) -> None:
+            metrics = state.get("metrics_obj")
+            if metrics is None:
+                return
+            day_fc: DayForecast = state["fc"]
+            m_cur = state["metric"]
+            sub_cur = state["sub_by_metric"][m_cur]
+            u_cur = "F" if str(self.cfg.get("temp_unit", "C")).strip().upper() == "F" else "C"
+            sp = sample_point_at_hour(metrics, hour_f)
+
+            sx, sy = sp["x"], sp["y"]
+            ix, iy = round(sx), round(sy)
+            chart_canvas.coords("scrub_line", ix, metrics.plot_y1, ix, metrics.plot_y2)
+            chart_canvas.coords("scrub_dot", ix, iy)
+
+            tag_txt = ("Hiện tại" if not is_en else "Now") if sp["is_now"] else sp["time_str"]
+            chip_w = state.get("chip_w_now", 60) if sp["is_now"] else state.get("chip_w_time", 46)
+            cx_chip = round(max(metrics.plot_x1 + chip_w * 0.5, min(metrics.plot_x2 - chip_w * 0.5, sx)))
+            cy_chip = 12
+            chart_canvas.coords("scrub_chip", cx_chip, cy_chip)
+            c_img = state.get("chip_now_tk") if sp["is_now"] else state.get("chip_time_tk")
+            if c_img is not None:
+                chart_canvas.itemconfigure("scrub_chip", image=c_img)
+            chart_canvas.coords("scrub_txt", cx_chip, cy_chip)
+            chart_canvas.itemconfigure("scrub_txt", text=tag_txt)
+
+            # Update Hero Icon (weather condition icon for temp, crisp metric icon otherwise)
+            ic_kind = sp["icon"]
+            if sp["is_now"] and self._last_weather:
+                ic_kind = self._last_weather.current_icon
+            icon_key = ("wx", ic_kind) if m_cur == "temp" else ("metric", m_cur)
+            if icon_key != state.get("hero_icon_key"):
+                state["hero_icon_key"] = icon_key
+                if m_cur == "temp":
+                    hi_im = render_hero_weather_icon(ic_kind, size=32, is_dark=p.is_dark, style=st, accent_hex=p.accent)
+                else:
+                    hi_im = render_metric_icon(m_cur, size=26, color_hex=p.accent, scale=4)
+                hi_tk = ImageTk.PhotoImage(hi_im, master=win)
+                lbl_hero_icon._icon_ref = hi_tk  # type: ignore[attr-defined]
+                lbl_hero_icon.configure(image=hi_tk)
+
+            # Update Hero Value, Subline & Live/Time Status
+            w_ref = self._last_weather
+            desc_show = (
+                weather_desc_for_lang(w_ref.current_code, w_ref.current_desc, lang)
+                if (sp["is_now"] and w_ref)
+                else weather_desc_for_lang(sp["weather_code"], sp["desc"], lang)
+            )
+            lbl_time_status.configure(text=desc_show, fg=p.accent)
+            btn_reset_now.pack_forget()
+
+            if m_cur == "temp":
+                show_v = sp["feels_display"] if sub_cur == "feels" else sp["temp_display"]
+                lbl_hero_val.configure(text=f"{int(round(show_v))}°")
+                hi_d = round(day_fc.temp_max * 9.0 / 5.0 + 32.0) if u_cur == "F" else day_fc.temp_max
+                lo_d = round(day_fc.temp_min * 9.0 / 5.0 + 32.0) if u_cur == "F" else day_fc.temp_min
+                hl_str = f"H:{hi_d}°  L:{lo_d}°" if is_en else f"C:{hi_d}°  T:{lo_d}°"
+                hum_v = w_ref.current_humidity if (sp["is_now"] and w_ref and w_ref.current_humidity) else sp["humidity"]
+                alt_lbl = (
+                    (f"Actual {sp['temp_display']}°" if sub_cur == "feels" else f"Feels {sp['feels_display']}°")
+                    if is_en
+                    else (f"Thực tế {sp['temp_display']}°" if sub_cur == "feels" else f"Cảm nhận {sp['feels_display']}°")
+                )
+                hum_lbl = f"Humidity {hum_v}%" if is_en else f"Ẩm {hum_v}%"
+                lbl_hero_sub.configure(text=f"{hl_str} · {alt_lbl} · {hum_lbl} · UV {day_fc.uv_max}")
+            elif m_cur == "aqi":
+                day_offset = (day_fc.date_obj - self._active_now().date()).days
+                acc_info = aqi_accuracy_info(
+                    w_ref.aqi_domain if w_ref else "cams_global",
+                    w_ref.aqi_grid_distance_km if w_ref else None,
+                    day_offset=day_offset,
+                    lang=lang,
+                )
+                has_aqi_pt = bool(sp.get("has_aqi")) or bool(sp["is_now"] and w_ref and w_ref.current_us_aqi is not None)
+                if not has_aqi_pt:
+                    lbl_hero_val.configure(text="--")
+                    lbl_time_status.configure(
+                        text=("No AQI data" if is_en else "Chưa có dữ liệu AQI"),
+                        fg=p.muted,
+                    )
+                    lbl_hero_sub.configure(
+                        text=(
+                            "Open-Meteo CAMS AQI forecast covers up to 4–5 days ahead."
+                            if is_en
+                            else "Open-Meteo CAMS chỉ dự báo chất lượng không khí tối đa 4–5 ngày tới."
+                        )
+                    )
+                    ab_bg, ab_bd, ab_fg = _aqi_banner_colors("nodata")
+                    aqi_alert_box.configure(bg=ab_bg, highlightbackground=ab_bd)
+                    lbl_aqi_warn.configure(
+                        text=("ℹ No AQI health alert for this day" if is_en else "ℹ Chưa có cảnh báo AQI cho ngày này"),
+                        bg=ab_bg,
+                        fg=ab_fg,
+                    )
+                    lbl_aqi_culprit.configure(
+                        text=(
+                            "Pollutant breakdown is available up to 4–5 days ahead"
+                            if is_en
+                            else "Dữ liệu tác nhân ô nhiễm chỉ có trong 4–5 ngày tới"
+                        ),
+                        bg=ab_bg,
+                        fg=p.muted,
+                    )
+                else:
+                    def _aq_pick(cur_attr: str, sp_key: str) -> Any:
+                        if sp["is_now"] and w_ref is not None:
+                            cv = getattr(w_ref, cur_attr, None)
+                            if cv is not None:
+                                return cv
+                        return sp.get(sp_key)
+
+                    aqi_v = int(_aq_pick("current_us_aqi", "us_aqi") or 0)
+                    pm25_v = float(_aq_pick("current_pm2_5", "pm2_5") or 0.0)
+                    pm10_v = float(_aq_pick("current_pm10", "pm10") or 0.0)
+                    eu_v = int(_aq_pick("current_eu_aqi", "eu_aqi") or 0)
+                    aqi_info = state.get("aqi_info") or analyze_aqi_harm_window(metrics.points, sub_mode="us_aqi", lang=lang)
+                    peak_aqi = int(day_fc.aqi_max) if day_fc.aqi_max is not None else int(round(aqi_info["peak_val"]))
+                    lbl_hero_val.configure(text=f"{pm25_v:.1f} µg/m³" if sub_cur == "pm25" else f"{aqi_v} AQI")
+                    aqi_lbl = us_aqi_level_label(aqi_v, lang)
+                    st_txt = f"⚠ {aqi_lbl}" if aqi_v >= 101 else aqi_lbl
+                    if aqi_v >= 151:
+                        st_fg = "#E5534B" if p.is_dark else "#C92A2A"
+                    elif aqi_v >= 101:
+                        st_fg = "#E6A23C" if p.is_dark else "#B86B00"
+                    elif aqi_v <= 50:
+                        st_fg = p.accent if st == "sans" else ("#4DC474" if p.is_dark else "#1E7E3E")
+                    else:
+                        st_fg = p.accent
+                    lbl_time_status.configure(text=st_txt, fg=st_fg)
+                    if is_en:
+                        lbl_hero_sub.configure(
+                            text=f"PM2.5: {pm25_v:.1f} · PM10: {pm10_v:.1f} µg/m³  |  EU AQI: {eu_v} · Peak: {peak_aqi}"
+                        )
+                    else:
+                        lbl_hero_sub.configure(
+                            text=f"PM2.5: {pm25_v:.1f} · PM10: {pm10_v:.1f} µg/m³  |  EU AQI: {eu_v} · Đỉnh: {peak_aqi}"
+                        )
+                    poll_map = {
+                        "pm2_5": (_aq_pick("current_pm2_5", "pm2_5"), _aq_pick("current_us_aqi_pm2_5", "us_aqi_pm2_5")),
+                        "pm10": (_aq_pick("current_pm10", "pm10"), _aq_pick("current_us_aqi_pm10", "us_aqi_pm10")),
+                        "no2": (_aq_pick("current_no2", "no2"), _aq_pick("current_us_aqi_no2", "us_aqi_no2")),
+                        "o3": (_aq_pick("current_ozone", "ozone"), _aq_pick("current_us_aqi_ozone", "us_aqi_ozone")),
+                        "so2": (_aq_pick("current_so2", "so2"), _aq_pick("current_us_aqi_so2", "us_aqi_so2")),
+                        "co": (_aq_pick("current_co", "co"), _aq_pick("current_us_aqi_co", "us_aqi_co")),
+                    }
+                    adv = aqi_health_advisory(
+                        aqi_v,
+                        poll_map,
+                        lang=lang,
+                        is_dragging=bool(getattr(win, "_is_dragging", False)),
+                        time_str=sp["time_str"],
+                        harm_window_str=str(aqi_info.get("window_str") or ""),
+                    )
+                    ab_bg, ab_bd, ab_fg = _aqi_banner_colors(str(adv["severity"]))
+                    cul_fg = p.muted if adv["severity"] == "moderate" else ab_fg
+                    aqi_alert_box.configure(bg=ab_bg, highlightbackground=ab_bd)
+                    lbl_aqi_warn.configure(text=str(adv["banner_title"]), bg=ab_bg, fg=ab_fg)
+                    lbl_aqi_culprit.configure(text=str(adv["culprits_line"]), bg=ab_bg, fg=cul_fg)
+                lbl_caption.configure(text=acc_info["caption_line"])
+            elif m_cur == "uv":
+                uv_v = w_ref.current_uv if (sp["is_now"] and w_ref and w_ref.current_uv > 0) else sp["uv_index"]
+                uv_txt = f"{uv_v:.0f}" if abs(uv_v - round(uv_v)) < 0.05 else f"{uv_v:.1f}"
+                lbl_hero_val.configure(text=uv_txt)
+                lvl_s = uv_level_label(uv_v, lang)
+                pk_lvl = uv_level_label(day_fc.uv_max, lang)
+                if is_en:
+                    lbl_hero_sub.configure(text=f"{lvl_s}   |   Daily peak: UV {day_fc.uv_max} ({pk_lvl})")
+                else:
+                    lbl_hero_sub.configure(text=f"{lvl_s}   |   Cao nhất ngày: UV {day_fc.uv_max} ({pk_lvl})")
+
+                uv_info = state.get("uv_info") or analyze_uv_harm_window(metrics.points, lang=lang)
+                w_str = str(uv_info.get("window_str") or "")
+                is_drag = bool(getattr(win, "_is_dragging", False))
+
+                if is_drag:
+                    active_sev, active_adv = uv_advice_for_value(uv_v, lang)
+                    if uv_v >= 6.0:
+                        banner_txt = (
+                            f"⚠ {sp['time_str']} · {lvl_s} UV ({uv_txt}) — Skin & eye risk!"
+                            if is_en
+                            else f"⚠ {sp['time_str']} · UV {lvl_s} ({uv_txt}) — Gây hại da & mắt!"
+                        )
+                    elif uv_v >= 3.0:
+                        banner_txt = (
+                            f"⚠ {sp['time_str']} · {lvl_s} UV ({uv_txt}) — Sun protection"
+                            if is_en
+                            else f"⚠ {sp['time_str']} · UV {lvl_s} ({uv_txt}) — Cần chống nắng"
+                        )
+                    else:
+                        sfx = (f" · Risk: {w_str}" if is_en else f" · Hại: {w_str}") if w_str else ""
+                        banner_txt = (
+                            f"✓ {sp['time_str']} · Safe UV ({uv_txt}){sfx}"
+                            if is_en
+                            else f"✓ {sp['time_str']} · UV an toàn ({uv_txt}){sfx}"
+                        )
+                elif sp["is_now"] and uv_v >= 6.0:
+                    active_sev, active_adv = uv_advice_for_value(uv_v, lang)
+                    sfx = f" · {w_str}" if w_str else ""
+                    banner_txt = (
+                        f"⚠ Harmful UV now ({uv_txt}){sfx}"
+                        if is_en
+                        else f"⚠ Đang ở giờ UV gây hại ({uv_txt}){sfx}"
+                    )
+                elif sp["is_now"] and uv_v >= 3.0:
+                    active_sev, active_adv = uv_advice_for_value(uv_v, lang)
+                    sfx = f" · {w_str}" if w_str else ""
+                    banner_txt = (
+                        f"⚠ Protection needed now (UV {uv_txt}){sfx}"
+                        if is_en
+                        else f"⚠ Đang ở giờ cần chống nắng (UV {uv_txt}){sfx}"
+                    )
+                elif w_str:
+                    active_sev = str(uv_info.get("severity") or "caution")
+                    active_adv = str(uv_info.get("advice") or "")
+                    pk_v = float(uv_info.get("peak_uv") or day_fc.uv_max)
+                    if pk_v >= 6.0:
+                        banner_txt = (
+                            f"⚠ Harmful UV: {w_str} (Peak {pk_v:g})"
+                            if is_en
+                            else f"⚠ Cảnh báo UV gây hại: {w_str} (Đỉnh {pk_v:g})"
+                        )
+                    else:
+                        banner_txt = (
+                            f"⚠ Caution UV: {w_str} (Peak {pk_v:g})"
+                            if is_en
+                            else f"⚠ Khung UV cần chống nắng: {w_str} (Đỉnh {pk_v:g})"
+                        )
+                else:
+                    active_sev = "safe"
+                    active_adv = str(uv_info.get("advice") or "")
+                    banner_txt = (
+                        "✓ Safe UV all day (< 3.0) · No hazard"
+                        if is_en
+                        else "✓ UV an toàn cả ngày (< 3.0) · Không gây hại"
+                    )
+
+                b_bg, b_bd, b_fg = _uv_banner_colors(active_sev)
+                seg_box.configure(bg=b_bg, highlightbackground=b_bd)
+                seg_lbls[1].grid_remove()
+                seg_lbls[0].grid(row=0, column=0, columnspan=2, sticky="ew", padx=2)
+                seg_lbls[0].configure(
+                    text=banner_txt,
+                    font=("Segoe UI", 8, "bold"),
+                    pady=4,
+                    wraplength=416,
+                    bg=b_bg,
+                    fg=b_fg,
+                    cursor="arrow",
+                )
+                lbl_caption.configure(text=active_adv)
+            elif m_cur == "rain":
+                if sub_cur == "prob":
+                    lbl_hero_val.configure(text=f"{sp['rain_prob']}%")
+                else:
+                    rm_v = w_ref.current_precip_mm if (sp["is_now"] and w_ref) else sp["rain_mm"]
+                    lbl_hero_val.configure(text=f"{rm_v:.1f} mm")
+                if is_en:
+                    lbl_hero_sub.configure(
+                        text=f"Chance {sp['rain_prob']}% · Hour {sp['rain_mm']:.1f} mm   |   Daily total: {day_fc.rain_sum_mm} mm"
+                    )
+                else:
+                    lbl_hero_sub.configure(
+                        text=f"Khả năng mưa {sp['rain_prob']}% ({sp['rain_mm']:.1f} mm)   |   Tổng ngày: {day_fc.rain_sum_mm} mm"
+                    )
+            elif m_cur == "humidity":
+                hum_v = w_ref.current_humidity if (sp["is_now"] and w_ref and w_ref.current_humidity) else sp["humidity"]
+                dew_raw = w_ref.current_dew_point if (sp["is_now"] and w_ref and w_ref.current_dew_point is not None) else None
+                dew_d = (round(dew_raw * 9.0 / 5.0 + 32.0) if u_cur == "F" else round(dew_raw)) if dew_raw is not None else sp["dew_point_display"]
+                if sub_cur == "dew":
+                    lbl_hero_val.configure(text=f"{dew_d}°")
+                    lbl_hero_sub.configure(
+                        text=(f"Dew point · Humidity {hum_v}% · Temp {sp['temp_display']}°" if is_en else f"Điểm sương · Độ ẩm {hum_v}% · Nhiệt độ {sp['temp_display']}°")
+                    )
+                else:
+                    lbl_hero_val.configure(text=f"{hum_v}%")
+                    lbl_hero_sub.configure(
+                        text=(f"Dew point is {dew_d}°   |   Temp {sp['temp_display']}°" if is_en else f"Điểm sương ở mức {dew_d}°   |   Nhiệt độ {sp['temp_display']}°")
+                    )
+            elif m_cur == "visibility":
+                vis_v = w_ref.current_visibility_km if (sp["is_now"] and w_ref and w_ref.current_visibility_km is not None) else sp["visibility_km"]
+                lbl_hero_val.configure(text=f"{vis_v:.0f} km" if vis_v >= 10 else f"{vis_v:.1f} km")
+                v_lvl = visibility_level_label(vis_v, lang)
+                lbl_hero_sub.configure(
+                    text=(f"{v_lvl}   |   Humidity {sp['humidity']}% · {desc_show}" if is_en else f"{v_lvl}   |   Độ ẩm {sp['humidity']}% · {desc_show}")
+                )
+            elif m_cur == "pressure":
+                p_hpa = w_ref.current_pressure_hpa if (sp["is_now"] and w_ref and w_ref.current_pressure_hpa is not None) else sp["pressure_hpa"]
+                p_mmhg = round(p_hpa * 0.750062, 1)
+                p_inhg = round(p_hpa * 0.02953, 2)
+                if sub_cur == "inhg":
+                    lbl_hero_val.configure(text=f"{p_inhg:.2f} inHg")
+                elif sub_cur == "mmhg":
+                    lbl_hero_val.configure(text=f"{p_mmhg:.1f} mmHg")
+                else:
+                    lbl_hero_val.configure(text=f"{int(round(p_hpa))} hPa")
+                trend_s = pressure_trend_label(sp["pressure_delta_3h"], lang)
+                lbl_hero_sub.configure(text=f"{trend_s}   |   {int(round(p_hpa))} hPa · {p_mmhg:.1f} mmHg · {p_inhg:.2f} inHg")
+            else:  # wind
+                w_v = w_ref.current_wind if (sp["is_now"] and w_ref) else sp["wind_kmh"]
+                g_v = w_ref.current_wind_gust if (sp["is_now"] and w_ref and w_ref.current_wind_gust) else sp["wind_gust_kmh"]
+                d_v = w_ref.current_wind_dir if (sp["is_now"] and w_ref) else sp["wind_dir_deg"]
+                disp_w = g_v if sub_cur == "gust" else w_v
+                lbl_hero_val.configure(text=f"{int(round(disp_w))} km/h")
+                dir_s = wind_dir_label(d_v, lang)
+                if is_en:
+                    lbl_hero_sub.configure(
+                        text=f"Speed {w_v} · Gusts {g_v} km/h · Dir {dir_s} · Max {day_fc.wind_max_kmh} km/h"
+                    )
+                else:
+                    lbl_hero_sub.configure(
+                        text=f"Gió {w_v} · Giật {g_v} km/h · Hướng {dir_s} · Tối đa {day_fc.wind_max_kmh} km/h"
+                    )
+
+        def _uv_banner_colors(severity: str) -> tuple[str, str, str]:
+            if severity in ("extreme", "very_high", "high"):
+                if st == "sans":
+                    return ("#3E1D1B", "#C93B32", "#FDECEC") if p.is_dark else ("#FCECEC", "#BD261E", "#8F1D17")
+                return ("#3D1E20", "#E5534B", "#FFDAD6") if p.is_dark else ("#FDECEC", "#D9382C", "#9E1F17")
+            if severity == "caution":
+                if st == "sans":
+                    return ("#2C2721", "#B0895A", "#F3E8D8") if p.is_dark else ("#F6F1EA", "#8D6846", "#5D422B")
+                return ("#382C18", "#E6A23C", "#FFE6B3") if p.is_dark else ("#FFF6E5", "#D98A26", "#8C520B")
+            if st == "sans":
+                return (p.field, p.border, p.ink)
+            return ("#183322", "#3E9D5C", "#BCECC9") if p.is_dark else ("#EAF7EE", "#3E9D5C", "#1E6636")
+
+        def _aqi_banner_colors(severity: str) -> tuple[str, str, str]:
+            if severity in ("hazardous", "very_unhealthy", "unhealthy"):
+                return _uv_banner_colors("high")
+            if severity == "sensitive":
+                return _uv_banner_colors("caution")
+            if severity == "good":
+                return _uv_banner_colors("safe")
+            return (p.field, p.border, p.ink)
+
+        def _fit_popup_geometry(reposition: bool = False) -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            win.update_idletasks()
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            pop_w = min(max(462, win.winfo_reqwidth() + 2), sw - 20)
+            pop_h = min(max(360, win.winfo_reqheight() + 2), sh - 56)
+            if reposition:
+                wx, wy = self.root.winfo_x(), self.root.winfo_y()
+                ww, wh = self.root.winfo_width(), self.root.winfo_height()
+                px = max(10, min(wx, sw - pop_w - 12))
+                if ww > 50:
+                    px = max(10, min(wx + max(0, (ww - pop_w) // 2), sw - pop_w - 12))
+                py = wy + wh + 6
+                if py + pop_h > sh - 44:
+                    py = max(10, wy - pop_h - 6)
+            else:
+                px = max(10, min(win.winfo_x(), sw - pop_w - 12))
+                py = max(10, min(win.winfo_y(), sh - pop_h - 44))
+            win.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
+
+        def _refresh_segmented_ui() -> None:
+            m_cur = state["metric"]
+            sub_cur = state["sub_by_metric"][m_cur]
+            opts: list[tuple[str, str]] | None = None
+            info_bar = ""
+
+            if m_cur == "aqi":
+                aqi_alert_holder.pack(fill="x", pady=(2, 2), before=lbl_caption)
+            else:
+                aqi_alert_holder.pack_forget()
+
+            if m_cur != "uv":
+                seg_box.configure(
+                    bg=seg_track_bg,
+                    highlightbackground=p.border if st in ("sans", "serif") else seg_track_bg,
+                )
+
+            if m_cur == "temp":
+                opts = [("actual", "Actual" if is_en else "Thực tế"), ("feels", "Feels Like" if is_en else "Cảm nhận")]
+                cap_txt = (
+                    ("Actual temperature." if sub_cur == "actual" else "Feels like (apparent temperature).")
+                    if is_en
+                    else ("Nhiệt độ thực tế." if sub_cur == "actual" else "Nhiệt độ cảm nhận.")
+                )
+            elif m_cur == "aqi":
+                w_ref = self._last_weather
+                day_fc_cur: DayForecast = state["fc"]
+                day_off = (day_fc_cur.date_obj - self._active_now().date()).days
+                opts = [("us_aqi", "US AQI"), ("pm25", "PM2.5 (µg/m³)")]
+                cap_txt = aqi_accuracy_info(
+                    w_ref.aqi_domain if w_ref else "cams_global",
+                    w_ref.aqi_grid_distance_km if w_ref else None,
+                    day_offset=day_off,
+                    lang=lang,
+                )["caption_line"]
+            elif m_cur == "uv":
+                cap_txt = "Hourly ultraviolet index." if is_en else "Chỉ số tia cực tím (UV) theo giờ."
+                info_bar = "0–2 Low · 3–5 Mod · 6–7 High · 8–10 V.High · 11+ Ext" if is_en else "0–2 Thấp · 3–5 TB · 6–7 Cao · 8–10 Rất cao · 11+ Cực cao"
+            elif m_cur == "rain":
+                opts = [("mm", "Rainfall (mm)" if is_en else "Lượng mưa (mm)"), ("prob", "Chance (%)" if is_en else "Khả năng (%)")]
+                cap_txt = (
+                    ("Hourly rainfall volume (mm)." if sub_cur == "mm" else "Hourly probability of precipitation (%).")
+                    if is_en
+                    else ("Lượng mưa theo từng giờ (mm)." if sub_cur == "mm" else "Xác suất xảy ra mưa theo giờ (%).")
+                )
+            elif m_cur == "humidity":
+                opts = [("rh", "Humidity (%)" if is_en else "Độ ẩm (%)"), ("dew", "Dew Point" if is_en else "Điểm sương")]
+                cap_txt = (
+                    ("Relative humidity (%)." if sub_cur == "rh" else "Dew point temperature.")
+                    if is_en
+                    else ("Độ ẩm không khí tương đối (%)." if sub_cur == "rh" else "Nhiệt độ điểm sương theo giờ.")
+                )
+            elif m_cur == "visibility":
+                cap_txt = "Estimated visibility distance (km)." if is_en else "Khoảng cách tầm nhìn ước tính theo giờ (km)."
+                info_bar = "<4 km Poor · 4–10 km Mod · 10–20 km Good · >20 km Clear" if is_en else "<4 km Hạn chế · 4–10 km TB · 10–20 km Tốt · >20 km Rất rõ"
+            elif m_cur == "pressure":
+                opts = [("hpa", "hPa"), ("inhg", "inHg")] if is_en else [("hpa", "hPa"), ("mmhg", "mmHg")]
+                cap_txt = (
+                    "Mean sea-level atmospheric pressure."
+                    if is_en
+                    else "Áp suất khí quyển theo mực nước biển."
+                )
+            else:  # wind
+                opts = [("speed", "Wind Speed" if is_en else "Tốc độ gió"), ("gust", "Gusts" if is_en else "Gió giật")]
+                cap_txt = (
+                    ("Sustained wind speed (dashed line: gusts)." if sub_cur == "speed" else "Peak hourly wind gusts (km/h).")
+                    if is_en
+                    else ("Tốc độ gió trung bình (nét đứt mảnh là gió giật)." if sub_cur == "speed" else "Tốc độ gió giật tối đa theo giờ (km/h).")
+                )
+
+            lbl_caption.configure(text=cap_txt)
+
+            if opts is not None:
+                seg_lbls[0].grid(row=0, column=0, columnspan=1, sticky="ew", padx=2)
+                seg_lbls[1].grid(row=0, column=1, sticky="ew", padx=2)
+                for idx_s, (key_s, text_s) in enumerate(opts):
+                    sl = seg_lbls[idx_s]
+                    is_act = sub_cur == key_s
+                    sl.configure(
+                        text=text_s,
+                        font=("Segoe UI", 9, "bold"),
+                        pady=5,
+                        wraplength=0,
+                        bg=seg_active_bg if is_act else seg_track_bg,
+                        fg=seg_active_fg if is_act else seg_idle_fg,
+                        cursor="hand2",
+                    )
+                    sl.bind("<Button-1>", lambda _e, sk=key_s: _switch_sub_mode(sk))
+            else:
+                seg_lbls[1].grid_remove()
+                seg_lbls[0].grid(row=0, column=0, columnspan=2, sticky="ew", padx=2)
+                seg_lbls[0].configure(
+                    text=info_bar,
+                    font=("Segoe UI", 8),
+                    pady=4,
+                    wraplength=416,
+                    bg=seg_track_bg,
+                    fg=p.muted,
+                    cursor="arrow",
+                )
+                seg_lbls[0].unbind("<Button-1>")
+
+        def _rebuild_chart_and_controls() -> None:
+            day_fc: DayForecast = state["fc"]
+            if not getattr(win, "_is_dragging", False):
+                state["hour_f"] = _default_hour_for(day_fc)
+            now_dt_cur = self._active_now()
+            state["last_now_min"] = (now_dt_cur.date(), now_dt_cur.hour, now_dt_cur.minute)
+            m_cur = state["metric"]
+            sub_cur = state["sub_by_metric"][m_cur]
+            u_cur = "F" if str(self.cfg.get("temp_unit", "C")).strip().upper() == "F" else "C"
+            btn_unit.configure(text=f"°{u_cur}")
+            btn_ref.configure(text="↻")
+            _refresh_metric_btn_images()
+            d_wd = day_abbr_for_lang(day_fc.date_obj, day_fc.weekday, lang)
+            city_cur = format_city_name(self._last_weather.city if self._last_weather else "", lang)
+            lbl_hdr_title.configure(text=f"{city_cur} · {d_wd} {day_fc.date_obj.strftime('%d/%m/%Y')}")
+            win.title(f"{w_title_pfx} {city_cur} — {d_wd} {day_fc.date_obj.strftime('%d/%m/%Y')}")
+
+            nh = _now_hour_for(day_fc)
+            cur_ovr: float | None = None
+            w_ref = self._last_weather
+            if nh is not None and w_ref is not None:
+                if m_cur == "temp":
+                    raw_t = (w_ref.current_feels_like_exact if sub_cur == "feels" else w_ref.current_temp_exact)
+                    if raw_t is None:
+                        raw_t = float(w_ref.current_feels_like if sub_cur == "feels" else w_ref.current_temp)
+                    cur_ovr = (raw_t * 9.0 / 5.0 + 32.0) if u_cur == "F" else raw_t
+                elif m_cur == "aqi":
+                    if sub_cur == "pm25":
+                        if w_ref.current_pm2_5 is not None:
+                            cur_ovr = float(w_ref.current_pm2_5)
+                    elif w_ref.current_us_aqi is not None:
+                        cur_ovr = float(w_ref.current_us_aqi)
+                elif m_cur == "uv":
+                    if w_ref.current_uv > 0:
+                        cur_ovr = float(w_ref.current_uv)
+                elif m_cur == "rain":
+                    cur_ovr = float(w_ref.today_rain_prob if sub_cur == "prob" else w_ref.current_precip_mm)
+                elif m_cur == "humidity":
+                    if sub_cur == "dew":
+                        if w_ref.current_dew_point is not None:
+                            cur_ovr = (w_ref.current_dew_point * 9.0 / 5.0 + 32.0) if u_cur == "F" else float(w_ref.current_dew_point)
+                    else:
+                        cur_ovr = float(w_ref.current_humidity)
+                elif m_cur == "visibility":
+                    if w_ref.current_visibility_km is not None:
+                        cur_ovr = float(w_ref.current_visibility_km)
+                elif m_cur == "pressure":
+                    if w_ref.current_pressure_hpa is not None:
+                        p_h = float(w_ref.current_pressure_hpa)
+                        cur_ovr = round(p_h * 0.750062, 1) if sub_cur == "mmhg" else (round(p_h * 0.02953, 2) if sub_cur == "inhg" else p_h)
+                else:
+                    cur_ovr = float(w_ref.current_wind_gust if sub_cur == "gust" else w_ref.current_wind)
+
+            chart_im, metrics = render_weather_chart_base(
+                day_fc,
+                metric=m_cur,
+                sub_mode=sub_cur,
+                unit=u_cur,
+                lang=lang,
+                is_dark=p.is_dark,
+                now_hour=nh,
+                current_override=cur_ovr,
+                width=chart_w,
+                height=chart_h,
+                scale=4,
+                bg_hex=p.card,
+                style=st,
+                accent_hex=p.accent,
+                ink_hex=p.ink,
+                muted_hex=p.muted,
+            )
+            state["metrics_obj"] = metrics
+            state["uv_info"] = analyze_uv_harm_window(metrics.points, lang=lang) if m_cur == "uv" else None
+            state["aqi_info"] = analyze_aqi_harm_window(metrics.points, sub_mode="us_aqi", lang=lang) if m_cur == "aqi" else None
+            tk_chart = ImageTk.PhotoImage(chart_im, master=win)
+
+            dot_outer = p.card if p.is_dark else "#FFFFFF"
+            dot_ring = "#FFFFFF" if p.is_dark else (p.ink if st == "sans" else p.accent)
+            dot_core = (p.card if st == "sans" else p.accent) if p.is_dark else "#FFFFFF"
+            scrub_dot_im = render_scrubber_dot(
+                size=25,
+                outer_hex=dot_outer,
+                ring_hex=dot_ring,
+                core_hex=dot_core,
+                is_dark=p.is_dark,
+                scale=4,
+            )
+            scrub_dot_tk = ImageTk.PhotoImage(scrub_dot_im, master=win)
+
+            from tkinter import font as _tkf
+
+            chip_font = ("Segoe UI", 8, "bold")
+            chip_f_obj = _tkf.Font(root=win, font=chip_font)
+            now_chip_lbl = "Now" if is_en else "Hiện tại"
+            chip_w_time = max(48, chip_f_obj.measure("23:59") + 16)
+            chip_w_now = max(62, chip_f_obj.measure(now_chip_lbl) + 16)
+            chip_h = max(18, min(22, chip_f_obj.metrics("linespace") + 3))
+            chip_r = max(2, min(chip_h // 2, pill_r))
+            chip_time_tk = ImageTk.PhotoImage(
+                render_rounded_pill(chip_w_time, chip_h, chip_r, p.accent, scale=4), master=win
+            )
+            chip_now_tk = ImageTk.PhotoImage(
+                render_rounded_pill(chip_w_now, chip_h, chip_r, p.accent, scale=4), master=win
+            )
+            state["chip_w_time"] = chip_w_time
+            state["chip_w_now"] = chip_w_now
+            state["chip_time_tk"] = chip_time_tk
+            state["chip_now_tk"] = chip_now_tk
+
+            chart_canvas.delete("all")
+            chart_canvas._chart_img_ref = tk_chart  # type: ignore[attr-defined]
+            chart_canvas._scrub_refs = (scrub_dot_tk, chip_time_tk, chip_now_tk)  # type: ignore[attr-defined]
+            chart_canvas.create_image(0, 0, anchor="nw", image=tk_chart)
+
+            guide_c = p.muted
+            chip_fg = p.accent_fg
+            chart_canvas.create_line(0, 0, 0, 0, fill=guide_c, width=1, tags="scrub_line")
+            chart_canvas.create_image(0, 0, image=scrub_dot_tk, anchor="center", tags="scrub_dot")
+            chart_canvas.create_image(0, 0, image=chip_time_tk, anchor="center", tags="scrub_chip")
+            chart_canvas.create_text(0, 0, text="", fill=chip_fg, font=chip_font, tags="scrub_txt")
+
+            _refresh_segmented_ui()
+            _update_scrubber_and_hero(state["hour_f"])
+            if state.get("popup_ready"):
+                _fit_popup_geometry(reposition=False)
+
+        def _switch_metric(mk: str) -> None:
+            _close_metric_menu()
+            if state["metric"] == mk:
+                return
+            state["metric"] = mk
+            _save_popup_prefs()
+            _rebuild_chart_and_controls()
+
+        def _switch_sub_mode(sk: str) -> None:
+            mk = state["metric"]
+            if state["sub_by_metric"].get(mk) == sk:
+                return
+            state["sub_by_metric"][mk] = sk
+            _save_popup_prefs()
+            _rebuild_chart_and_controls()
+
+        def _select_day(df: DayForecast) -> None:
+            state["fc"] = df
+            state["hour_f"] = _default_hour_for(df)
+            self._detail_key = ("weather", df.date_obj)
+            self.selected_weather_date = df.date_obj
+            for d_obj, p_lbl in day_pills:
+                _style_pill_widget(p_lbl, d_obj == df.date_obj, w_pad=8, h_px=24, rad=day_r)
+            self._redraw_from_state()
+            _rebuild_chart_and_controls()
+
+        def _snap_to_default() -> None:
+            df = state["fc"]
+            state["hour_f"] = _default_hour_for(df)
+            _update_scrubber_and_hero(state["hour_f"])
+
+        def _on_scrub_event(event: tk.Event, dragging: bool = True) -> None:
+            metrics = state.get("metrics_obj")
+            if metrics is None:
+                return
+            win._is_dragging = dragging  # type: ignore[attr-defined]
+            raw_h = metrics.x_to_hour(event.x)
+            if metrics.now_hour is not None and abs(raw_h - metrics.now_hour) < 0.25:
+                hf = metrics.now_hour
+            else:
+                hf = round(raw_h * 12.0) / 12.0
+            state["hour_f"] = max(0.0, min(23.0, hf))
+            _update_scrubber_and_hero(state["hour_f"])
+
+        def _on_scrub_release(_event: tk.Event | None = None) -> None:
+            win._is_dragging = False  # type: ignore[attr-defined]
+            _snap_to_default()
+
+        chart_canvas.bind("<ButtonPress-1>", lambda e: _on_scrub_event(e, True))
+        chart_canvas.bind("<B1-Motion>", lambda e: _on_scrub_event(e, True))
+        chart_canvas.bind("<ButtonRelease-1>", _on_scrub_release)
+        win.bind("<FocusOut>", lambda _e: _on_scrub_release() if getattr(win, "_is_dragging", False) else None)
+
+        def _refresh_from_worker(new_fc: DayForecast) -> None:
+            state["fc"] = new_fc
+            if not getattr(win, "_is_dragging", False):
+                state["hour_f"] = _default_hour_for(new_fc)
+            _rebuild_chart_and_controls()
+
+        win._refresh_live_fn = _refresh_from_worker  # type: ignore[attr-defined]
+
+        _rebuild_chart_and_controls()
+
+        def _tick_live_now() -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            day_fc: DayForecast = state["fc"]
+            now_dt = self._active_now()
+            if day_fc.date_obj == now_dt.date() and not getattr(win, "_is_dragging", False):
+                cur_key = (now_dt.date(), now_dt.hour, now_dt.minute)
+                if cur_key != state.get("last_now_min"):
+                    state["hour_f"] = _default_hour_for(day_fc)
+                    _rebuild_chart_and_controls()
+            win.after(30_000, _tick_live_now)
+
+        win.after(30_000, _tick_live_now)
+
+        _fit_popup_geometry(reposition=True)
+        state["popup_ready"] = True
         self._reveal_popup_window(win)
 
     def _open_system_detail_popup(self, kind: str) -> None:
@@ -2259,7 +3456,7 @@ class ESLDeskWidget:
                 city=city,
                 latitude=lat,
                 longitude=lon,
-                cache_minutes=int(w_cfg.get("cache_minutes", 15)),
+                cache_minutes=int(w_cfg.get("cache_minutes", 5)),
                 force=force_weather,
             )
 
@@ -2301,6 +3498,18 @@ class ESLDeskWidget:
                 self._last_stats = stats
                 self._redraw_from_state(now=now)
                 self._check_due_reminders()
+                if (
+                    self._detail_win is not None
+                    and self._detail_win.winfo_exists()
+                    and self._detail_key is not None
+                    and self._detail_key[0] == "weather"
+                    and not getattr(self._detail_win, "_is_dragging", False)
+                ):
+                    ref_fn = getattr(self._detail_win, "_refresh_live_fn", None)
+                    target_d = self._detail_key[1]
+                    fc_match = next((d for d in weather.weekly if d.date_obj == target_d), None)
+                    if callable(ref_fn) and fc_match is not None:
+                        ref_fn(fc_match)
 
             self.root.after(0, _update_ui)
         finally:
@@ -2490,17 +3699,11 @@ class ESLDeskWidget:
         win.configure(bg=th.paper, highlightbackground=th.accent, highlightthickness=2)
         win.resizable(False, False)
         win.wm_attributes("-topmost", True)
-
-        pop_w, pop_h = 370, 210
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        px = max(12, sw - pop_w - 18)
-        py = max(40 if IS_MACOS else 12, sh - pop_h - (84 if IS_MACOS else 62))
-        win.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
         _set_window_icon(win, _active_icon_path(self.cfg))
         win.bind("<Escape>", lambda _e: self._close_reminder_popup())
 
-        header = tk.Frame(win, bg=th.paper, padx=12, pady=8)
-        header.pack(fill="x")
+        header = tk.Frame(win, bg=th.paper, padx=14, pady=10)
+        header.pack(fill="x", side="top")
         rem_txt = self._format_reminder_countdown(ev, mins_left, self._active_now(), is_en)
         rec_tag = (" · ↻ Recurring" if is_en else " · ↻ Lặp lại") if ev.is_recurring else ""
         tk.Label(
@@ -2519,10 +3722,45 @@ class ESLDeskWidget:
                 bg=th.paper,
             ).pack(side="right")
 
-        tk.Frame(win, bg=th.ink, height=1).pack(fill="x", padx=12)
+        tk.Frame(win, bg=th.divider_soft, height=1).pack(fill="x", padx=14, side="top")
 
-        body = tk.Frame(win, bg=th.paper, padx=12, pady=8)
-        body.pack(fill="both", expand=True)
+        # Pack button bar before expanding body so DPI scaling or long titles never clip action buttons
+        btn_bar = tk.Frame(win, bg=th.paper)
+        btn_bar.pack(fill="x", side="bottom", padx=14, pady=(6, 12))
+
+        def _snooze_5m() -> None:
+            self._snooze_reminders[occ_key] = (self._active_now() + timedelta(minutes=5), ev)
+            self._close_reminder_popup()
+
+        make_pill_button(
+            btn_bar,
+            "Dismiss" if is_en else "Đã hiểu",
+            self._close_reminder_popup,
+            bg=th.accent,
+            fg="#FFFFFF",
+            hover_bg=th.accent_dark,
+            parent_bg=th.paper,
+            pad_x=16,
+            height=32,
+            radius=8,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="right", padx=(8, 0))
+        make_pill_button(
+            btn_bar,
+            "Snooze 5m" if is_en else "Nhắc lại sau 5 phút",
+            _snooze_5m,
+            bg=th.btn_bg,
+            fg=th.ink,
+            hover_bg=th.pill,
+            parent_bg=th.paper,
+            pad_x=14,
+            height=32,
+            radius=8,
+            font=("Segoe UI", 9),
+        ).pack(side="right")
+
+        body = tk.Frame(win, bg=th.paper, padx=14, pady=10)
+        body.pack(fill="both", expand=True, side="top")
         date_pfx = f"{ev.start.strftime('%d/%m/%Y')} · "
         tk.Label(
             body,
@@ -2540,8 +3778,8 @@ class ESLDeskWidget:
             bg=th.paper,
             anchor="w",
             justify="left",
-            wraplength=342,
-        ).pack(fill="x", pady=(2, 4))
+            wraplength=360,
+        ).pack(fill="x", pady=(3, 4))
         if ev.location:
             tk.Label(
                 body,
@@ -2550,46 +3788,36 @@ class ESLDeskWidget:
                 fg=th.muted,
                 bg=th.paper,
                 anchor="w",
-                wraplength=342,
+                justify="left",
+                wraplength=360,
             ).pack(fill="x")
 
         links = extract_meeting_links(ev, include_maps_for_address=True, lang=lang)
         if links:
-            link_bar = tk.Frame(body, bg=th.paper, pady=4)
+            link_bar = tk.Frame(body, bg=th.paper, pady=6)
             link_bar.pack(fill="x")
             for lbl, url in links[:3]:
-                tk.Button(
+                make_pill_button(
                     link_bar,
-                    text=lbl,
-                    command=lambda u=url: webbrowser.open(u),
+                    lbl,
+                    lambda u=url: webbrowser.open(u),
                     bg=th.accent,
                     fg="#FFFFFF",
-                    activebackground=th.accent_dark,
-                    activeforeground="#FFFFFF",
+                    hover_bg=th.accent_dark,
+                    parent_bg=th.paper,
+                    pad_x=12,
+                    height=28,
+                    radius=7,
                     font=("Segoe UI", 9, "bold"),
-                    bd=0,
-                    padx=9,
-                    pady=2,
-                    cursor="hand2",
                 ).pack(side="left", padx=(0, 6))
 
-        btn_bar = tk.Frame(win, bg=th.paper, padx=12, pady=8)
-        btn_bar.pack(fill="x", side="bottom")
-
-        def _snooze_5m() -> None:
-            self._snooze_reminders[occ_key] = (self._active_now() + timedelta(minutes=5), ev)
-            self._close_reminder_popup()
-
-        ttk.Button(
-            btn_bar,
-            text="Dismiss" if is_en else "Đã hiểu",
-            command=self._close_reminder_popup,
-        ).pack(side="right", padx=(6, 0))
-        ttk.Button(
-            btn_bar,
-            text="Snooze 5m" if is_en else "Nhắc lại sau 5 phút",
-            command=_snooze_5m,
-        ).pack(side="right")
+        win.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        pop_w = min(max(390, win.winfo_reqwidth() + 4), sw - 24)
+        pop_h = min(max(210, win.winfo_reqheight() + 4), sh - 80)
+        px = max(12, sw - pop_w - 18)
+        py = max(40 if IS_MACOS else 12, sh - pop_h - (84 if IS_MACOS else 62))
+        win.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
 
         self._reveal_popup_window(win)
 
