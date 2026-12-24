@@ -32,10 +32,11 @@ A lightweight, cross-platform E-Ink-inspired desktop widget for **Windows** and 
   - Interactive **1-month calendar grid** right below `TODAY` (optically centered dates & buttons, `<` / `>` month navigation, and an automatic `Today` button when viewing another month).
   - Click any date or truncated event row to open a detailed popup with **1-click launch buttons** for `Zoom`, `Discord`, `Google Meet`, `Teams`, `Zalo`, `Telegram`, `Messenger`, `Slack`, `Google Docs/Sheets/Slides/Drive`, `Notion`, `Figma`, `GitHub`, `YouTube`, `Google Maps`, and more.
   - **Customizable Event Reminders & Personal Events:** Create custom reminders on **any date** (no Google Calendar link required) with **All-day / Timed**, **Yearly / Monthly / Weekly / Weekdays / Daily / Custom** recurrence, **Location** (+ **`Maps`** button with an **`(i)`** hint: opens Google Maps homepage when blank, opens pasted links directly, or searches typed addresses), and flexible alerts (**minutes / hours / days / weeks** before, at custom `HH:MM`, plus **Snooze 5m**). Also notifies before upcoming Google Calendar `.ics` timed events (`0–240` min customizable in **Settings**).
-- **7-Day Weather Forecast (`Mon → Sun`) via Open-Meteo:**
+- **Interactive 24-Hour Weather Charts & 7-Day Forecast (`Mon → Sun`) via Open-Meteo:**
   - Auto-detects location & timezone via IP or allows manual city lookup / coordinates / timezone.
   - Instant **`°C` ↔ `°F`** switching (click the temperature next to `SYSTEM`, use the right-click menu, or change it in **Settings**).
-  - Click any `Mon..Sun` tile for daily min–max temperature, rain probability, precipitation, wind speed, UV index, and hourly slots.
+  - **Interactive 24-Hour Weather Charts (8 Metrics, Style-Harmonized across all 6 Light/Dark styles):** Click today's weather summary or any `Mon..Sun` tile to open the interactive chart popup with a compact metric picker next to `°C` (**Weather Conditions** `Actual / Feels Like`, **Air Quality** `US AQI / PM2.5`, **UV Index**, **Wind** `Speed / Gusts`, **Precipitation** `mm / %`, **Humidity** `RH / Dew Point`, **Visibility**, and **Pressure** `hPa / mmHg / inHg`). Hold and drag along the smooth 24h curve to inspect any hour and release to snap back to real-time.
+  - **Health & Safety Advisories:** Shaded harmful-UV risk window + live WHO sun-protection alert banner (`UV ≥ 3` / `≥ 6`), plus **Open-Meteo CAMS Air Quality** health warnings identifying dominant harmful pollutants (`PM2.5`, `PM10`, `NO₂`, `O₃`, `SO₂`, `CO`), nearest CAMS model grid distance (`km`), and estimated accuracy.
 - **Real-Time System & Hardware Monitor (`RAM / CPU / GPU & Temperature`, 2s refresh):**
   - Displays RAM (`GB` & `%`), CPU (`%`), GPU (Windows zero-subprocess `nvml.dll` with `nvidia-smi` fallback; macOS Intel & Apple Silicon M1–M4 via throttled `ioreg IOAccelerator`), and machine temperature next to `SYSTEM`.
   - Uses ultra-lightweight partial region repainting (`patch_widget_system_stats`, updating only the `SYSTEM` quadrant when values change) so real-time 2-second monitoring keeps idle CPU overhead near zero (`~0.1%`).
@@ -123,7 +124,7 @@ Double-click any empty area on the widget (or **Right-click → `Settings...`**)
 | **Click calendar day (`Mon..Sun`)** | Open day details popup with 1-click meeting/link buttons |
 | **Click `TODAY` / `Upcoming` event row** | View full event title and details when truncated |
 | **Click colored pill (`Open Zoom`, `Open Meet`...)** | Launch meeting link or document directly |
-| **Click weather day (`Mon..Sun`)** | Open detailed weather & hourly breakdown popup |
+| **Click weather summary or day (`Mon..Sun`)** | Open interactive 24h weather & AQI chart popup (8 metrics) |
 | **Click temperature next to `SYSTEM`** | Toggle `°C` ↔ `°F` immediately |
 | **Click `RAM` / `CPU` / `GPU` bars** | Inspect top applications using that resource |
 | **Press `Esc`** | Close active popup |
@@ -139,7 +140,8 @@ desk-widget/
 ├── modern_ui.py        # Material-inspired anti-aliased controls, scrollable dropdowns, (i) popovers & live retheming
 ├── renderer.py         # Pillow HiDPI renderer (6 Light/Dark styles, custom bg framing, tone & frosted scrim)
 ├── calendar_client.py  # .ics / embed URL fetcher, parser & meeting-link detector
-├── weather_client.py   # Open-Meteo 7-day weather & IP geolocation/timezone client
+├── weather_client.py   # Open-Meteo 7-day weather, Air Quality (CAMS) & IP geolocation/timezone client
+├── weather_chart.py    # HiDPI 24h spline chart renderer, metric icons, UV & AQI health advisories
 ├── system_client.py    # Windows & macOS (Apple Silicon/Intel) RAM/CPU/GPU/temp monitor
 ├── updater.py          # App copyright metadata, GitHub Releases checker & OS asset selector
 ├── build_app.py        # PyInstaller standalone packaging script (.exe / .dmg)
@@ -219,10 +221,11 @@ Widget để bàn nhỏ gọn đa nền tảng cho **Windows** và **macOS (Appl
   - Lưới **lịch 1 tháng** ngay trong khung `HÔM NAY` (căn giữa đều chữ & số, nút `<` / `>` đổi tháng thẳng hàng, tự hiện nút `Hôm nay` khi chuyển sang tháng khác).
   - Bấm vào ô ngày hoặc dòng sự kiện rút gọn để mở popup chi tiết đầy đủ kèm **nút mở thẳng 1-click** cho nhiều ứng dụng (`Zoom`, `Discord`, `Google Meet`, `Teams`, `Zalo`, `Telegram`, `Messenger`, `Slack`, `Google Docs/Sheets/Slides/Drive`, `Notion`, `Figma`, `GitHub`, `YouTube`, `Google Maps`...).
   - **Nhắc nhở sự kiện & Tạo lịch cá nhân:** Tự tạo sự kiện/lời nhắc cho **bất kỳ ngày nào** (không cần có sẵn sự kiện Google Calendar) với tùy chọn **Cả ngày / Theo giờ**, lặp lại **Không lặp / Hàng ngày / Hàng tuần / Hàng tháng / Hàng năm / T2–T6 / Tùy chỉnh**, **Thêm vị trí** (kèm nút **`Maps`** & ký hiệu **`(i)`**: mở thẳng Google Maps để tìm địa điểm khi ô còn trống, mở trực tiếp link đã dán hoặc tìm địa chỉ đã nhập), và hẹn báo trước theo **phút / giờ / ngày / tuần** (`lúc HH:MM`, có **Nhắc lại sau 5 phút**). Đồng thời tự nhắc trước sự kiện `.ics` trong ngày (`0–240` phút trong **Cài đặt**).
-- **Thời tiết 7 ngày (`T2 → CN`) qua Open-Meteo:**
+- **Thời tiết 7 ngày (`T2 → CN`) & Biểu đồ tương tác 24h qua Open-Meteo:**
   - Tự động xác định vị trí & múi giờ theo mạng (IP) hoặc cho phép nhập tay tên thành phố / tọa độ / múi giờ.
   - Hỗ trợ chuyển đổi đơn vị nhiệt độ **`°C` ↔ `°F`** (nhấn trực tiếp vào dòng nhiệt độ cạnh `HỆ THỐNG`, chọn trong menu chuột phải, hoặc chỉnh trong **Cài đặt**).
-  - Bấm vào từng ngày `T2..CN` để xem nhiệt độ min–max, % mưa, lượng mưa, gió, UV và dự báo theo khung giờ.
+  - **Biểu đồ thời tiết tương tác 24h (8 mục, đồng bộ cả 6 style Sáng/Tối):** Bấm vào vùng thời tiết hôm nay hoặc từng ngày `T2..CN` để mở popup biểu đồ mượt, chọn nhanh 8 mục cạnh nút `°C` (**Điều kiện thời tiết** `Thực tế / Cảm nhận`, **Chất lượng không khí** `US AQI / PM2.5`, **Chỉ số UV**, **Gió** `Tốc độ / Giật`, **Lượng mưa** `mm / %`, **Độ ẩm** `% / Điểm sương`, **Tầm nhìn**, **Áp suất** `hPa / mmHg`), giữ-kéo để xem từng khung giờ và thả ra tự trở về thời gian thực.
+  - **Cảnh báo sức khỏe UV & Không khí (Open-Meteo CAMS):** Đánh dấu khung giờ tia UV gây hại kèm banner cảnh báo chống nắng, đồng thời cảnh báo chất lượng không khí gây hại, chỉ rõ các tác nhân chính (`PM2.5`, `PM10`, `NO₂`, `O₃`, `SO₂`, `CO`), khoảng cách tới điểm lưới CAMS gần nhất và ước lượng độ chuẩn xác.
 - **Giám sát hệ thống Real-time mỗi `2 giây` (RAM / CPU / GPU & Nhiệt độ máy):**
   - Hiển thị mức sử dụng RAM (`GB` & `%`), CPU (`%`), GPU (Windows đọc trực tiếp qua `nvml.dll` không mở tiến trình phụ, fallback `nvidia-smi`; macOS Intel & Apple Silicon M1–M4 qua `ioreg IOAccelerator` giới hạn chu kỳ nhẹ) và nhiệt độ máy cạnh chữ `HỆ THỐNG`.
   - Tối ưu chỉ vẽ lại đúng vùng `SYSTEM` khi thông số thay đổi (`patch_widget_system_stats`), nên chạy real-time vẫn cực nhẹ (`~0.1%` CPU trên Windows).
@@ -305,7 +308,7 @@ Nhấn đúp vào khoảng trống trên widget (hoặc **chuột phải → `C�
 | **Click ô ngày (`T2..CN` lịch)** | Mở popup chi tiết sự kiện & nút mở nhanh app của ngày đó |
 | **Click dòng sự kiện `HÔM NAY` / `Sắp tới`** | Xem tên đầy đủ & chi tiết khi tiêu đề bị rút gọn `...` |
 | **Click nút màu (`Mở Zoom`, `Mở Discord`...)** | Mở thẳng link họp / tài liệu bằng trình duyệt hoặc app mặc định |
-| **Click ô thời tiết (`T2..CN`)** | Xem chi tiết thời tiết & khung giờ trong ngày |
+| **Click vùng thời tiết hôm nay hoặc ô ngày (`T2..CN`)** | Mở biểu đồ tương tác 24h (8 mục thời tiết, UV & AQI) |
 | **Click dòng nhiệt độ cạnh `HỆ THỐNG`** | Đổi nhanh đơn vị `°C` ↔ `°F` |
 | **Click thanh `RAM` / `CPU` / `GPU`** | Xem top ứng dụng đang sử dụng tài nguyên |
 | **Nhấn `Esc`** | Đóng nhanh cửa sổ popup đang mở |
