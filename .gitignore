@@ -1,6 +1,7 @@
 # Private local config, session tokens, personal calendar caches & runtime files
 config.json
 session.json
+.waqi_secret.bin
 *.ics
 custom_icon_*.ico
 custom_logo_*.*
@@ -13,4 +14,3 @@ preview_*.png
 build/
 dist/
 *.spec
-*.dmg

@@ -8,10 +8,10 @@ import unittest
 
 from calendar_client import CalendarEvent, extract_meeting_links, normalize_calendar_url, parse_ics_for_date
 from renderer import (
+    AQUA_DARK,
+    AQUA_LIGHT,
     BOTANICAL_DARK,
     BOTANICAL_LIGHT,
-    MACOS_DARK,
-    MACOS_LIGHT,
     MINIMAL_SANS_DARK,
     MINIMAL_SANS_LIGHT,
     PAPER_SERIF_DARK,
@@ -31,7 +31,7 @@ from renderer import (
     render_widget_with_hits,
     resolve_theme,
 )
-from system_client import SystemMonitor, SystemStats, _detect_mac_gpu_name, _read_mac_gpu, _short_gpu_name, top_ram_processes
+from system_client import SystemMonitor, SystemStats, _short_gpu_name, top_ram_processes
 from weather_client import DayForecast, WeatherClient, WeatherData, detect_location, detect_location_with_tz
 
 
@@ -165,8 +165,8 @@ class TestESLWidget(unittest.TestCase):
         self.assertEqual(resolve_theme("system", style="botanical", system_is_dark=True), BOTANICAL_DARK)
         self.assertEqual(resolve_theme("system", style="botanical", system_is_dark=False), BOTANICAL_LIGHT)
         self.assertNotEqual(BOTANICAL_LIGHT.accent, PAPER_SERIF_LIGHT.accent)
-        self.assertEqual(resolve_theme("light", style="macos"), MACOS_LIGHT)
-        self.assertEqual(resolve_theme("dark", style="macos"), MACOS_DARK)
+        self.assertEqual(resolve_theme("light", style="aqua"), AQUA_LIGHT)
+        self.assertEqual(resolve_theme("dark", style="aqua"), AQUA_DARK)
         self.assertEqual(resolve_theme("light", style="pixel"), PIXEL_LIGHT)
         self.assertEqual(resolve_theme("dark", style="pixel"), PIXEL_DARK)
         self.assertEqual(resolve_theme("light", style="xiaomi"), XIAOMI_LIGHT)
@@ -177,17 +177,6 @@ class TestESLWidget(unittest.TestCase):
         self.assertEqual(_w_maps._build_maps_url("   "), "https://www.google.com/maps")
         self.assertEqual(_w_maps._build_maps_url("https://maps.app.goo.gl/demo"), "https://maps.app.goo.gl/demo")
         self.assertIn("query=Ha%20Noi", _w_maps._build_maps_url("Ha Noi"))
-
-        from unittest.mock import MagicMock, patch
-        import renderer
-        with patch.object(renderer.sys, "platform", "darwin"), patch(
-            "renderer.subprocess.run", return_value=MagicMock(returncode=0, stdout="Dark\n")
-        ):
-            self.assertTrue(renderer.is_system_dark_mode())
-        with patch.object(renderer.sys, "platform", "darwin"), patch(
-            "renderer.subprocess.run", return_value=MagicMock(returncode=1, stdout="")
-        ):
-            self.assertFalse(renderer.is_system_dark_mode())
 
     def test_system_monitor(self) -> None:
         stats = SystemMonitor().read(sample_interval=0.2)
@@ -218,7 +207,7 @@ class TestESLWidget(unittest.TestCase):
         updated_stats = SystemStats(88, 76, 18.2, 24.0, 64, "RTX 3050 Ti", 2048, 4096, 65.0, 61.0)
         patched_img, patched_hits, _ = patch_widget_system_stats(cache, updated_stats, temp_unit="C", lang="vi")
         self.assertEqual(patched_img.size, (480, 224))
-        self.assertEqual({h.payload for h in patched_hits if h.action == "inspect_system"}, {"ram", "cpu", "gpu"})
+        self.assertEqual({h.payload for h in patched_hits if h.action == "inspect_system"}, {"ram", "cpu", "gpu", "net"})
 
     def test_auto_location_resolve(self) -> None:
         client = WeatherClient()
@@ -247,21 +236,7 @@ class TestESLWidget(unittest.TestCase):
         self.assertEqual(format_temp(25, "F"), "77°F")
         self.assertEqual(format_temp(25, "F", with_unit=False), "77°")
 
-    def test_macos_helpers_mocked(self) -> None:
-        from unittest.mock import patch
-        sample_ioreg = (
-            '  | |   "PerformanceStatistics" = {"Device Utilization %"=27,'
-            '"In use system memory"=536870912,"Temperature(C)"=46}\n'
-        )
-        with patch("system_client.subprocess.check_output", return_value=sample_ioreg):
-            util, name, v_used, _, gtemp = _read_mac_gpu("Apple M3 Pro")
-        self.assertEqual(util, 27)
-        self.assertEqual(name, "Apple M3 Pro")
-        self.assertEqual(v_used, 512)
-        self.assertEqual(gtemp, 46.0)
-
-        with patch("system_client.subprocess.check_output", return_value="Apple M2 Max\n"):
-            self.assertEqual(_detect_mac_gpu_name(), "Apple M2 Max")
+    def test_short_gpu_name(self) -> None:
         self.assertEqual(_short_gpu_name("Intel(R) Iris(R) Plus"), "Iris(R) Plus")
 
     def test_circle_logo_mask_and_no_personal_icons(self) -> None:
@@ -308,14 +283,7 @@ class TestESLWidget(unittest.TestCase):
             os.environ, {"APPDATA": r"C:\TempAppData"}
         ):
             self.assertEqual(widget._get_user_data_dir(), os.path.join(r"C:\TempAppData", "desk-widget"))
-        with patch.object(widget, "IS_FROZEN", True), patch.object(widget, "IS_WINDOWS", False), patch.object(
-            widget, "IS_MACOS", True
-        ):
-            self.assertTrue(
-                widget._get_user_data_dir().replace("\\", "/").endswith("Library/Application Support/desk-widget")
-            )
 
-        import plistlib
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             ver_path = build_app._write_win_version_file(os.path.join(td, "win_version_info.txt"))
@@ -323,17 +291,6 @@ class TestESLWidget(unittest.TestCase):
                 ver_txt = vf.read()
             self.assertIn("Copyright (c) 2026 hhuuphucc (MIT License)", ver_txt)
             self.assertIn("LegalCopyright", ver_txt)
-
-            mac_app = os.path.join(td, "desk-widget.app")
-            os.makedirs(os.path.join(mac_app, "Contents"), exist_ok=True)
-            plist_file = os.path.join(mac_app, "Contents", "Info.plist")
-            with open(plist_file, "wb") as pf:
-                plistlib.dump({"CFBundleName": "old"}, pf)
-            build_app._patch_macos_info_plist(mac_app)
-            with open(plist_file, "rb") as pf:
-                patched = plistlib.load(pf)
-            self.assertEqual(patched["CFBundleIdentifier"], "com.deskwidget.app")
-            self.assertEqual(patched["NSHumanReadableCopyright"], "Copyright (c) 2026 hhuuphucc (MIT License)")
 
     def test_update_checker(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -345,14 +302,8 @@ class TestESLWidget(unittest.TestCase):
 
         assets = [
             {"name": "desk-widget-windows-x64.exe", "browser_download_url": "https://example.com/win.exe"},
-            {"name": "desk-widget-macos-apple-silicon.dmg", "browser_download_url": "https://example.com/mac-arm.dmg"},
-            {"name": "desk-widget-macos-intel.dmg", "browser_download_url": "https://example.com/mac-intel.dmg"},
         ]
         self.assertEqual(pick_asset_for_platform(assets, "win32", "AMD64")["name"], "desk-widget-windows-x64.exe")
-        self.assertEqual(
-            pick_asset_for_platform(assets, "darwin", "arm64")["name"], "desk-widget-macos-apple-silicon.dmg"
-        )
-        self.assertEqual(pick_asset_for_platform(assets, "darwin", "x86_64")["name"], "desk-widget-macos-intel.dmg")
 
         self.assertEqual(check_for_update(repo="").status, "not_configured")
 
@@ -427,7 +378,7 @@ class TestESLWidget(unittest.TestCase):
         self.assertTrue(any(h.action == "toggle_temp_unit" for h in scaled_hits))
         self.assertTrue(any(h.action == "open_weather_today" for h in scaled_hits))
         self.assertEqual(sum(1 for h in scaled_hits if h.action == "select_weather_day"), 7)
-        self.assertEqual({h.payload for h in scaled_hits if h.action == "inspect_system"}, {"ram", "cpu", "gpu"})
+        self.assertEqual({h.payload for h in scaled_hits if h.action == "inspect_system"}, {"ram", "cpu", "gpu", "net"})
 
         out_dir = os.environ.get("ESL_PREVIEW_DIR", os.path.dirname(os.path.abspath(__file__)))
         preview_path = os.path.join(out_dir, "preview_widget.png")
@@ -610,20 +561,17 @@ END:VCALENDAR
 
         self.assertEqual(format_pretty_date(date(2026, 12, 2), "vi"), "2 thg 12, 2026")
         self.assertEqual(format_pretty_date(date(2026, 12, 2), "en"), "Dec 2, 2026")
-        for st in ("macos", "pixel", "xiaomi", "serif", "botanical", "sans"):
+        for st in ("aqua", "pixel", "xiaomi", "serif", "botanical", "sans"):
             for dk in (False, True):
                 pal = get_dialog_theme(st, dk)
                 self.assertEqual(pal.is_dark, dk)
         self.assertEqual(get_dialog_theme("xiaomi", False).check_shape, "circle")
-        self.assertEqual(get_dialog_theme("macos", False).check_shape, "rounded")
+        self.assertEqual(get_dialog_theme("aqua", False).check_shape, "rounded")
         self.assertTrue(callable(make_pill_dropdown))
         self.assertEqual(mousewheel_units(0), 0)
         self.assertEqual(mousewheel_units(120, platform="win32"), -1)
         self.assertEqual(mousewheel_units(-240, platform="win32"), 2)
         self.assertEqual(mousewheel_units(30, platform="win32"), -1)
-        self.assertEqual(mousewheel_units(1, platform="darwin"), -1)
-        self.assertEqual(mousewheel_units(-2, platform="darwin"), 2)
-        self.assertEqual(mousewheel_units(-8, platform="darwin"), 3)
 
         from dateutil import tz as _tz
         from weather_client import WORLD_TIMEZONES, geocode_city_with_tz
@@ -652,7 +600,7 @@ END:VCALENDAR
         icon_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_icon.ico")
         bg_sample = icon_p if os.path.exists(icon_p) else None
 
-        for st in ("macos", "pixel", "xiaomi"):
+        for st in ("aqua", "pixel", "xiaomi"):
             self.assertTrue(is_modern_desktop_style(st))
             for mode in ("light", "dark"):
                 out, hits, _, th, cache = render_widget_cached(
@@ -663,7 +611,7 @@ END:VCALENDAR
                     theme_mode=mode,
                     logo_path=bg_sample,
                     bg_path=bg_sample,
-                    logo_pos="far_right" if st == "macos" else ("after_title" if st == "pixel" else "far_left"),
+                    logo_pos="far_right" if st == "aqua" else ("after_title" if st == "pixel" else "far_left"),
                     bg_pos="bottom_right" if st == "xiaomi" else "left",
                     now=now,
                 )
@@ -680,9 +628,9 @@ END:VCALENDAR
 
         # Verify bg_path="__none__" cleanly disables background image/watermark across paper & desktop styles
         clean_paper, _, _, _, _ = render_widget_cached(cal, weather, stats, style="botanical", bg_path="__none__", now=now)
-        clean_mac, _, _, _, _ = render_widget_cached(cal, weather, stats, style="macos", bg_path="__none__", now=now)
+        clean_aqua, _, _, _, _ = render_widget_cached(cal, weather, stats, style="aqua", bg_path="__none__", now=now)
         self.assertEqual(clean_paper.size, (480, 224))
-        self.assertEqual(clean_mac.size, (480, 224))
+        self.assertEqual(clean_aqua.size, (480, 224))
 
         # Verify background tone (original vs negative RGB inversion keeping alpha) & custom zoom/pan framing
         from renderer import apply_bg_tone, compose_bg_layer
@@ -708,23 +656,23 @@ END:VCALENDAR
                 now=now,
             )
             self.assertEqual(neg_card.size, (480, 224))
-            mac_vivid, _, _, _, _ = render_widget_cached(
+            aqua_vivid, _, _, _, _ = render_widget_cached(
                 cal,
                 weather,
                 stats,
-                style="macos",
+                style="aqua",
                 bg_path=bg_sample,
                 bg_opacity=0.80,
                 now=now,
             )
-            self.assertEqual(mac_vivid.size, (480, 224))
+            self.assertEqual(aqua_vivid.size, (480, 224))
         else:
             import tempfile
 
             with tempfile.TemporaryDirectory() as td:
                 op_img_path = Path(td) / "opaque_bg.png"
                 _Img.new("RGB", (120, 80), (45, 95, 145)).save(op_img_path)
-                for st in ("botanical", "macos"):
+                for st in ("botanical", "aqua"):
                     vivid_card, _, _, _, _ = render_widget_cached(
                         cal,
                         weather,
@@ -761,12 +709,17 @@ END:VCALENDAR
         self.assertEqual(acc_vn["resolution_km"], 40)
         self.assertIn("5.7 km", acc_vn["caption_line"])
         self.assertIn("~40 km", acc_vn["caption_line"])
-        self.assertIn("~70–80%", acc_vn["caption_line"])
+        self.assertIn("Open-Meteo CAMS", acc_vn["caption_line"])
+        self.assertNotIn("%", acc_vn["caption_line"])
+        self.assertEqual(acc_vn["pct_range"], "")
         acc_eu = aqi_accuracy_info("cams_europe", 4.2, day_offset=0, lang="en")
         self.assertEqual(acc_eu["resolution_km"], 11)
-        self.assertIn("~80–85%", acc_eu["caption_line"])
+        self.assertIn("~11 km", acc_eu["caption_line"])
+        self.assertNotIn("%", acc_eu["caption_line"])
         acc_fut = aqi_accuracy_info("cams_global", None, day_offset=2, lang="en")
-        self.assertEqual(acc_fut["pct_range"], "~60–70%")
+        self.assertEqual(acc_fut["pct_range"], "")
+        self.assertIn("Forecast", acc_fut["caption_line"])
+        self.assertNotIn("%", acc_fut["caption_line"])
 
         self.assertEqual(wind_dir_label(0, "vi"), "B")
         self.assertEqual(wind_dir_label(45, "vi"), "ĐB")
@@ -952,7 +905,7 @@ END:VCALENDAR
             ("pressure", "hpa"),
             ("pressure", "mmhg"),
         )
-        for st in ("macos", "pixel", "xiaomi", "botanical", "serif", "sans"):
+        for st in ("aqua", "pixel", "xiaomi", "botanical", "serif", "sans"):
             for dark in (True, False):
                 for metric, sub in all_combos:
                     im, metrics = weather_chart.render_weather_chart_base(
@@ -1097,7 +1050,7 @@ END:VCALENDAR
         adv_un = weather_chart.aqi_health_advisory(159, base_polls, lang="vi")
         self.assertEqual(adv_un["severity"], "unhealthy")
         self.assertTrue(adv_un["is_harmful"])
-        self.assertEqual(adv_un["dominant_keys"], ["pm2_5"])
+        self.assertEqual(adv_un["dominant_keys"], ["pm2_5", "pm10", "so2"])
         self.assertIn("PM2.5", adv_un["culprits_line"])
 
         multi_polls = {
@@ -1110,13 +1063,13 @@ END:VCALENDAR
         }
         adv_multi = weather_chart.aqi_health_advisory(156, multi_polls, lang="en")
         self.assertEqual(adv_multi["dominant_keys"], ["pm2_5", "o3", "pm10"])
-        self.assertIn("+1", adv_multi["culprits_line"])
+        self.assertIn("PM10", adv_multi["culprits_line"])
         self.assertIn("O₃", adv_multi["culprits_line"])
 
         # Fallback concentration-to-AQI estimation when sub-indices are omitted
         adv_est = weather_chart.aqi_health_advisory(125, {"pm2_5": (44.0, None), "co": (1500.0, None)}, lang="vi")
         self.assertEqual(adv_est["severity"], "sensitive")
-        self.assertEqual(adv_est["dominant_keys"], ["pm2_5"])
+        self.assertEqual(adv_est["dominant_keys"], ["pm2_5", "co"])
 
         for val_chk, exp_sev in (
             (30, "good"),

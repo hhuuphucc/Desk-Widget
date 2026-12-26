@@ -1,26 +1,30 @@
-"""Lightweight floating E-Ink ESL desktop widget (Windows & macOS Intel/Apple Silicon)."""
+"""Lightweight floating E-Ink ESL desktop widget (Windows)."""
 
 from __future__ import annotations
 
+import atexit
 from datetime import date, datetime, timedelta
+import copy
 import json
 import os
-import plistlib
+import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
+from typing import Any
 from urllib.parse import quote
 import uuid
+import weakref
 import webbrowser
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from dateutil import tz
 import psutil
 
 IS_WINDOWS = sys.platform == "win32"
-IS_MACOS = sys.platform == "darwin"
 
 if IS_WINDOWS:
     import ctypes
@@ -59,28 +63,44 @@ if IS_WINDOWS:
         wintypes.UINT,
     ]
     _USER32.LoadImageW.restype = wintypes.HANDLE
+    _USER32.DestroyIcon.argtypes = [wintypes.HANDLE]
+    _USER32.DestroyIcon.restype = wintypes.BOOL
     _USER32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     _USER32.SendMessageW.restype = ctypes.c_ssize_t
+    _USER32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _USER32.PostMessageW.restype = wintypes.BOOL
+    _USER32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _USER32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _USER32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _USER32.EnumWindows.restype = wintypes.BOOL
 else:
     _USER32 = None  # type: ignore[assignment]
 
 from calendar_client import (
+    DEFAULT_CALENDAR_COLORS,
     EN_WEEKDAYS,
+    LOCAL_CALENDAR_ID,
     CalendarClient,
     CalendarEvent,
     CalendarSummary,
     VN_WEEKDAYS,
     _get_tz,
     build_rrule_from_preset,
+    clean_event_description,
     describe_repeat_options,
     extract_meeting_links,
     find_due_local_reminders,
     find_due_reminders,
     format_event_time,
     local_events_to_ics,
+    normalize_calendar_configs,
+    normalize_color_hex,
     parse_clock_time,
     parse_ics_for_date,
 )
+from icon_renderer import render_info_icon_rgba
+from lunar_vi import get_lunar_almanac, solar_to_lunar
 from modern_ui import (
     ACCENT as MUI_ACCENT,
     ACCENT_HOVER as MUI_ACCENT_HOVER,
@@ -101,6 +121,7 @@ from modern_ui import (
     TONAL_HOVER as MUI_TONAL_HOVER,
     apply_modern_ttk_style,
     attach_placeholder,
+    attach_popup_resize,
     format_pretty_date,
     get_dialog_theme,
     make_info_button,
@@ -111,6 +132,7 @@ from modern_ui import (
     make_rounded_rect_photo,
     mousewheel_units,
     open_date_picker,
+    open_dot_color_picker,
     read_entry_clean,
     retheme_dialog_tree,
 )
@@ -130,7 +152,22 @@ from renderer import (
     resolve_theme,
     set_sun_location,
 )
-from system_client import SystemMonitor, SystemStats, top_cpu_processes, top_gpu_processes, top_ram_processes
+from system_chart import compute_sparkline_stats, render_system_sparkline
+from system_client import (
+    SystemMonitor,
+    SystemStats,
+    format_net_speed,
+    quantize_net_bps,
+    top_cpu_processes,
+    top_gpu_processes,
+    top_ram_processes,
+)
+from tray_manager import (
+    TrayManager,
+    clamp_rect_to_visible_work_area,
+    get_work_area_for_rect,
+    snap_rect_to_work_area,
+)
 from updater import (
     APP_AUTHOR,
     APP_COPYRIGHT,
@@ -147,6 +184,7 @@ from updater import (
 __copyright__ = APP_COPYRIGHT
 __license__ = APP_LICENSE
 from weather_chart import (
+    MAX_SCRUB_HOUR,
     analyze_aqi_harm_window,
     analyze_uv_harm_window,
     aqi_health_advisory,
@@ -165,11 +203,15 @@ from weather_client import (
     WeatherClient,
     WeatherData,
     aqi_accuracy_info,
+    clear_waqi_token,
     day_abbr_for_lang,
     format_city_name,
+    format_sunrise_sunset,
     geocode_city,
     geocode_city_with_tz,
+    load_waqi_token,
     pressure_trend_label,
+    save_waqi_token,
     us_aqi_level_label,
     uv_level_label,
     visibility_level_label,
@@ -183,14 +225,12 @@ RESOURCE_DIR = str(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__fi
 
 
 def _get_user_data_dir() -> str:
-    """Store user config & custom assets locally in source mode, or in OS app-data when frozen (.exe/.app)."""
+    """Store user config & custom assets locally in source mode, or in OS app-data when frozen (.exe)."""
     if not IS_FROZEN:
         return os.path.dirname(os.path.abspath(__file__))
     if IS_WINDOWS:
         root = os.environ.get("APPDATA") or os.path.expanduser("~")
         return os.path.join(root, "desk-widget")
-    if IS_MACOS:
-        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "desk-widget")
     return os.path.join(os.path.expanduser("~"), ".config", "desk-widget")
 
 
@@ -198,9 +238,7 @@ BASE_DIR = _get_user_data_dir()
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 PID_PATH = os.path.join(BASE_DIR, "widget.pid")
 ICON_PATH = os.path.join(RESOURCE_DIR, "app_icon.ico")
-MAC_PLIST_LABEL = "com.deskwidget.app"
-MAC_PLIST_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{MAC_PLIST_LABEL}.plist")
-TRANSPARENT_KEY = "systemTransparent" if IS_MACOS else "#010101"
+TRANSPARENT_KEY = "#010101"
 
 DEFAULT_CONFIG = {
     "owner_name": "Desk Widget",
@@ -218,6 +256,9 @@ DEFAULT_CONFIG = {
     "logo_pos": "before_title",
     "last_media_dir": "",
     "calendars": [],
+    "local_calendar_color": DEFAULT_CALENDAR_COLORS[0],
+    "dot_color_mode": "auto",
+    "lunar_dot_color": "",
     "refresh_seconds": 60,
     "sys_refresh_seconds": 2.0,
     "timezone": "Asia/Ho_Chi_Minh",
@@ -228,6 +269,8 @@ DEFAULT_CONFIG = {
     "auto_start": True,
     "icon_path": ICON_PATH,
     "always_on_top": False,
+    "lock_position": False,
+    "edge_snap": True,
     "scale": 1.0,
     "window_x": None,
     "window_y": None,
@@ -243,6 +286,7 @@ DEFAULT_CONFIG = {
         "latitude": 21.0184,
         "longitude": 105.8461,
         "cache_minutes": 5,
+        "use_waqi": False,
     },
 }
 
@@ -256,8 +300,6 @@ def is_autostart_enabled() -> bool:
     if IS_WINDOWS:
         lnk = _startup_shortcut_path()
         return bool(lnk and os.path.exists(lnk))
-    if IS_MACOS:
-        return os.path.exists(MAC_PLIST_PATH)
     return False
 
 
@@ -329,38 +371,7 @@ def _convert_image_to_ico(src_path: str, dst_ico: str) -> None:
 
 
 def set_autostart(enabled: bool, ico_path: str = "") -> None:
-    """Create or remove auto-start entry (Windows Startup shortcut or macOS LaunchAgent)."""
-    if IS_MACOS:
-        if not enabled:
-            try:
-                subprocess.run(["launchctl", "unload", MAC_PLIST_PATH], check=False, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
-            if os.path.exists(MAC_PLIST_PATH):
-                try:
-                    os.remove(MAC_PLIST_PATH)
-                except Exception:
-                    pass
-            return
-
-        os.makedirs(os.path.dirname(MAC_PLIST_PATH), exist_ok=True)
-        prog_args = [sys.executable] if IS_FROZEN else [sys.executable, os.path.join(RESOURCE_DIR, "widget.py")]
-        plist_data = {
-            "Label": MAC_PLIST_LABEL,
-            "ProgramArguments": prog_args,
-            "WorkingDirectory": BASE_DIR,
-            "RunAtLoad": True,
-            "KeepAlive": False,
-        }
-        with open(MAC_PLIST_PATH, "wb") as f:
-            plistlib.dump(plist_data, f)
-        try:
-            subprocess.run(["launchctl", "unload", MAC_PLIST_PATH], check=False, stderr=subprocess.DEVNULL)
-            subprocess.run(["launchctl", "load", MAC_PLIST_PATH], check=False, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-        return
-
+    """Create or remove auto-start entry (Windows Startup shortcut)."""
     if not IS_WINDOWS:
         return
 
@@ -400,6 +411,64 @@ def set_autostart(enabled: bool, ico_path: str = "") -> None:
     subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], creationflags=flags, check=False)
 
 
+def _upgrade_info_button_icon(
+    btn: tk.Label,
+    parent: tk.Misc,
+    size: int,
+    palette: DialogPalette,
+    parent_bg: str | None = None,
+) -> tk.Label:
+    """Replace a make_info_button label's raster images with crisp 6x icon_renderer (i) icons."""
+    sz = max(18, int(size))
+    pbg = parent_bg or palette.card
+
+    def _make_pair(pal: DialogPalette) -> tuple[ImageTk.PhotoImage, ImageTk.PhotoImage]:
+        idle_rgba = render_info_icon_rgba(sz, fg_color=pal.accent, bg_color=pal.field, hover=False)
+        hover_rgba = render_info_icon_rgba(sz, fg_color=pal.tonal_fg, bg_color=pal.tonal_bg, hover=True)
+        return (
+            ImageTk.PhotoImage(idle_rgba, master=parent),
+            ImageTk.PhotoImage(hover_rgba, master=parent),
+        )
+
+    im_idle, im_hover = _make_pair(palette)
+    btn._imgs = (im_idle, im_hover)  # type: ignore[attr-defined]
+    btn._p = palette  # type: ignore[attr-defined]
+    btn._pbg = pbg  # type: ignore[attr-defined]
+    btn.configure(image=im_idle, bg=pbg)
+
+    def _retheme_crisp(_old_p: DialogPalette, new_p: DialogPalette, cmap: dict[str, str]) -> None:
+        btn._p = new_p  # type: ignore[attr-defined]
+        btn._pbg = cmap.get(str(btn._pbg).lower(), new_p.card)  # type: ignore[attr-defined]
+        ni, nh = _make_pair(new_p)
+        btn._imgs = (ni, nh)  # type: ignore[attr-defined]
+        btn.configure(image=ni, bg=btn._pbg)  # type: ignore[attr-defined]
+
+    btn._retheme_fn = _retheme_crisp  # type: ignore[attr-defined]
+    return btn
+
+
+def _make_crisp_info_button(
+    parent: tk.Misc,
+    title: str,
+    message: str,
+    palette: DialogPalette | None = None,
+    parent_bg: str | None = None,
+    size: int = 24,
+    ok_text: str = "Đã hiểu",
+) -> tk.Label:
+    p = palette or get_dialog_theme("pixel", False)
+    btn = make_info_button(
+        parent,
+        title=title,
+        message=message,
+        palette=p,
+        parent_bg=parent_bg,
+        size=size,
+        ok_text=ok_text,
+    )
+    return _upgrade_info_button_icon(btn, parent, size=size, palette=p, parent_bg=parent_bg)
+
+
 def _enable_dpi_awareness() -> None:
     if not IS_WINDOWS:
         return
@@ -416,7 +485,39 @@ def _enable_dpi_awareness() -> None:
             pass
 
 
-_ICON_PHOTO_CACHE: dict[tuple[int, str], ImageTk.PhotoImage] = {}
+_ICON_PHOTO_CACHE: weakref.WeakKeyDictionary[tk.Misc, dict[str, ImageTk.PhotoImage]] = weakref.WeakKeyDictionary()
+_WIN32_HICON_CACHE: dict[tuple[str, int], int] = {}
+
+
+def _destroy_cached_hicons() -> None:
+    if not IS_WINDOWS or _USER32 is None:
+        _WIN32_HICON_CACHE.clear()
+        return
+    for _key, hicon in list(_WIN32_HICON_CACHE.items()):
+        if hicon:
+            try:
+                _USER32.DestroyIcon(hicon)
+            except Exception:
+                pass
+    _WIN32_HICON_CACHE.clear()
+
+
+atexit.register(_destroy_cached_hicons)
+
+
+def _get_cached_hicon(ico_path: str, size: int) -> int:
+    if not IS_WINDOWS or _USER32 is None or not ico_path:
+        return 0
+    norm_p = os.path.normcase(os.path.abspath(ico_path))
+    cache_key = (norm_p, int(size))
+    hicon = _WIN32_HICON_CACHE.get(cache_key)
+    if hicon:
+        return hicon
+    hicon = _USER32.LoadImageW(None, ico_path, 1, int(size), int(size), 0x00000010)
+    if hicon:
+        _WIN32_HICON_CACHE[cache_key] = int(hicon)
+        return int(hicon)
+    return 0
 
 
 def _apply_win32_icons(win: tk.Tk | tk.Toplevel, ico_path: str) -> None:
@@ -427,11 +528,53 @@ def _apply_win32_icons(win: tk.Tk | tk.Toplevel, ico_path: str) -> None:
             return
         hwnd = _USER32.GetAncestor(win.winfo_id(), GA_ROOT) or wintypes.HWND(win.winfo_id())
         for icon_type, size in ((0, 16), (1, 48)):
-            hicon = _USER32.LoadImageW(None, ico_path, 1, size, size, 0x00000010)
+            hicon = _get_cached_hicon(ico_path, size)
             if hicon:
                 _USER32.SendMessageW(hwnd, 0x0080, icon_type, hicon)
     except Exception:
         pass
+
+
+def _load_preview_rgba(path: str, max_dim: int = 1280) -> Image.Image:
+    """Decode an image capped to max_dim before RGBA conversion/transpose (keeps original file untouched)."""
+    limit = max(32, int(max_dim))
+    with Image.open(path) as raw_im:
+        try:
+            exif_orient = raw_im.getexif().get(274, 1)
+        except Exception:
+            exif_orient = 1
+        if raw_im.format == "JPEG" and raw_im.mode in ("RGB", "L", "CMYK"):
+            try:
+                raw_im.draft("RGB", (limit, limit))
+            except Exception:
+                pass
+        if raw_im.width > limit or raw_im.height > limit:
+            im = raw_im.copy()
+            im.thumbnail((limit, limit), Image.Resampling.LANCZOS, reducing_gap=2.0)
+        else:
+            im = raw_im.copy()
+    try:
+        if exif_orient in (2, 3, 4, 5, 6, 7, 8):
+            ops = {
+                2: Image.Transpose.FLIP_LEFT_RIGHT,
+                3: Image.Transpose.ROTATE_180,
+                4: Image.Transpose.FLIP_TOP_BOTTOM,
+                5: Image.Transpose.TRANSPOSE,
+                6: Image.Transpose.ROTATE_270,
+                7: Image.Transpose.TRANSVERSE,
+                8: Image.Transpose.ROTATE_90,
+            }
+            transposed = im.transpose(ops[exif_orient])
+            im.close()
+            im = transposed
+        if im.mode != "RGBA":
+            rgba = im.convert("RGBA")
+            im.close()
+            im = rgba
+        return im
+    except Exception:
+        im.close()
+        raise
 
 
 def _build_maps_url(loc_text: str) -> str:
@@ -446,7 +589,7 @@ def _build_maps_url(loc_text: str) -> str:
 
 
 def _set_window_icon(win: tk.Tk | tk.Toplevel, ico_path: str) -> None:
-    """Apply window icon cleanly on both Windows (.ico + AppUserModelID) and macOS/Linux (iconphoto)."""
+    """Apply window icon cleanly on Windows (.ico + AppUserModelID + cached iconphoto)."""
     if not ico_path or not os.path.exists(ico_path):
         return
     if IS_WINDOWS:
@@ -458,81 +601,351 @@ def _set_window_icon(win: tk.Tk | tk.Toplevel, ico_path: str) -> None:
         except Exception:
             pass
     try:
-        cache_key = (id(win.winfo_toplevel() if isinstance(win, tk.Tk) else win.master), ico_path)
-        photo = _ICON_PHOTO_CACHE.get(cache_key)
+        root_win = win if isinstance(win, tk.Tk) else win._root()  # type: ignore[attr-defined]
+        norm_p = os.path.normcase(os.path.abspath(ico_path))
+        bucket = _ICON_PHOTO_CACHE.get(root_win)
+        if bucket is None:
+            bucket = {}
+            _ICON_PHOTO_CACHE[root_win] = bucket
+        photo = bucket.get(norm_p)
         if photo is None:
-            img = Image.open(ico_path).convert("RGBA").resize((128, 128), Image.Resampling.LANCZOS)
-            photo = ImageTk.PhotoImage(img, master=win)
-            _ICON_PHOTO_CACHE[cache_key] = photo
+            with Image.open(ico_path) as raw_im:
+                img = raw_im.convert("RGBA").resize((128, 128), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img, master=root_win)
+            img.close()
+            bucket[norm_p] = photo
         win.iconphoto(isinstance(win, tk.Tk), photo)
         win._desk_icon_ref = photo  # type: ignore[attr-defined]
     except Exception:
         pass
     if IS_WINDOWS:
         try:
-            win.after(60, lambda: _apply_win32_icons(win, ico_path))
+            old_aid = getattr(win, "_win32_icon_after_id", None)
+            if old_aid:
+                try:
+                    win.after_cancel(old_aid)
+                except Exception:
+                    pass
+            aid = win.after(60, lambda: _apply_win32_icons(win, ico_path))
+            win._win32_icon_after_id = aid  # type: ignore[attr-defined]
+            if not getattr(win, "_win32_icon_destroy_bound", False):
+                win._win32_icon_destroy_bound = True  # type: ignore[attr-defined]
+
+                def _cleanup_icon_refs(ev: tk.Event) -> None:
+                    if ev.widget is not win:
+                        return
+                    cur_aid = getattr(win, "_win32_icon_after_id", None)
+                    if cur_aid:
+                        win._win32_icon_after_id = None  # type: ignore[attr-defined]
+                        try:
+                            win.after_cancel(cur_aid)
+                        except Exception:
+                            pass
+                    if hasattr(win, "_desk_icon_ref"):
+                        win._desk_icon_ref = None  # type: ignore[attr-defined]
+
+                win.bind("<Destroy>", _cleanup_icon_refs, add="+")
         except Exception:
             pass
 
 
-def _replace_existing_instance() -> None:
-    """Terminate any older running desk-widget instance so only one widget exists."""
+_CONFIG_SAVE_LOCK = threading.Lock()
+_WM_CLOSE = 0x0010
+
+
+def _norm_abs_path(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    except Exception:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _current_instance_identity() -> tuple[str, str]:
+    """Return (mode, normalized_target_path) for this running instance."""
+    if IS_FROZEN:
+        return ("frozen", _norm_abs_path(sys.executable))
+    return ("source", _norm_abs_path(__file__))
+
+
+def _pid_stop_sentinel_path(pid: int, pid_path: str | None = None) -> str:
+    base = os.path.dirname(pid_path or PID_PATH) or BASE_DIR
+    return os.path.join(base, f"widget.stop.{int(pid)}")
+
+
+def _read_pid_record(pid_path: str | None = None) -> dict[str, Any] | None:
+    """Read PID record from widget.pid (supports JSON record and legacy plain int PID)."""
+    target = pid_path or PID_PATH
+    if not os.path.exists(target):
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if not raw:
+            return None
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return None
+            pid = int(data.get("pid", 0))
+            if pid <= 0:
+                return None
+            ct_raw = data.get("create_time")
+            return {
+                "pid": pid,
+                "create_time": float(ct_raw) if ct_raw is not None else None,
+                "mode": str(data.get("mode") or ""),
+                "path": _norm_abs_path(str(data.get("path") or "")),
+            }
+        pid = int(raw)
+        if pid <= 0:
+            return None
+        return {"pid": pid, "create_time": None, "mode": "", "path": ""}
+    except Exception:
+        return None
+
+
+def _write_pid_record(pid_path: str | None = None) -> None:
+    target = pid_path or PID_PATH
+    my_pid = os.getpid()
+    mode, my_path = _current_instance_identity()
+    create_time: float | None = None
+    try:
+        create_time = float(psutil.Process(my_pid).create_time())
+    except Exception:
+        pass
+    payload = {
+        "pid": my_pid,
+        "create_time": create_time,
+        "mode": mode,
+        "path": my_path,
+    }
+    try:
+        parent = os.path.dirname(target) or BASE_DIR
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".pid_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+            raise
+    except Exception:
+        pass
+
+
+def _is_verified_instance_process(
+    proc: psutil.Process,
+    expected_mode: str,
+    expected_path: str,
+    expected_create_time: float | None = None,
+) -> bool:
+    """Strictly verify a process matches exact script/EXE path (and create_time if known).
+
+    Never matches broad substrings like 'widget.py' or 'desk-widget'.
+    """
+    norm_expected = _norm_abs_path(expected_path)
+    if not norm_expected:
+        return False
+    try:
+        if expected_create_time is not None:
+            actual_ct = float(proc.create_time())
+            if abs(actual_ct - float(expected_create_time)) > 2.0:
+                return False
+        if expected_mode == "frozen":
+            proc_exe = proc.exe()
+            return bool(proc_exe) and _norm_abs_path(proc_exe) == norm_expected
+        # Source mode: must be Python executable AND have an exact script argument match
+        name = (proc.name() or "").lower()
+        exe_l = (proc.exe() or "").lower()
+        if "python" not in name and "python" not in os.path.basename(exe_l):
+            return False
+        cmdline = proc.cmdline() or []
+        if len(cmdline) < 2:
+            return False
+        proc_cwd = ""
+        try:
+            proc_cwd = proc.cwd() or ""
+        except Exception:
+            pass
+        for arg in cmdline[1:]:
+            if not arg or arg.startswith("-"):
+                continue
+            cand = arg
+            if not os.path.isabs(cand) and proc_cwd:
+                cand = os.path.join(proc_cwd, cand)
+            if _norm_abs_path(cand) == norm_expected:
+                return True
+        return False
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError, ValueError):
+        return False
+
+
+def _send_wm_close_to_pid(pid: int) -> None:
+    """Best-effort graceful WM_CLOSE to top-level window(s) belonging to pid on Windows."""
+    if not IS_WINDOWS or _USER32 is None:
+        return
+    try:
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        target_pid = int(pid)
+
+        def _cb(hwnd: wintypes.HWND, _lp: wintypes.LPARAM) -> bool:
+            w_pid = wintypes.DWORD(0)
+            _USER32.GetWindowThreadProcessId(hwnd, ctypes.byref(w_pid))
+            if int(w_pid.value) == target_pid:
+                try:
+                    _USER32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+            return True
+
+        cb_fn = EnumWindowsProc(_cb)
+        _USER32.EnumWindows(cb_fn, 0)
+    except Exception:
+        pass
+
+
+def _replace_existing_instance(
+    *,
+    pid_path: str | None = None,
+    expected_mode: str | None = None,
+    expected_path: str | None = None,
+    grace_timeout: float = 1.5,
+    terminate_timeout: float = 2.0,
+    write_pid: bool = True,
+) -> list[int]:
+    """Safely request an exact-match prior desk-widget instance to exit before replacing PID.
+
+    Returns the list of verified PIDs that were asked to stop/terminated.
+    Unverifiable processes (mismatching path, test_widget.py, other_widget.py, etc.) are left untouched.
+    """
+    target_pid_path = pid_path or PID_PATH
+    cur_mode, cur_path = _current_instance_identity()
+    mode = expected_mode or cur_mode
+    target_path = _norm_abs_path(expected_path or cur_path)
+
     my_pid = os.getpid()
     skip_pids = {my_pid, os.getppid()}
     try:
         skip_pids.add(psutil.Process(os.getppid()).ppid())
     except Exception:
         pass
-    exe_base = os.path.basename(sys.executable).lower()
-    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
-        try:
-            pid = proc.info["pid"]
-            if pid in skip_pids:
-                continue
-            name = (proc.info["name"] or "").lower()
-            cmd = " ".join(proc.info["cmdline"] or []).lower()
-            is_source_dup = "python" in name and "widget.py" in cmd
-            is_frozen_dup = IS_FROZEN and (name == exe_base or "desk-widget" in name)
-            if is_source_dup or is_frozen_dup:
-                proc.terminate()
-                proc.wait(timeout=2)
-        except Exception:
-            pass
-    try:
-        os.makedirs(os.path.dirname(PID_PATH), exist_ok=True)
-        with open(PID_PATH, "w", encoding="utf-8") as f:
-            f.write(str(my_pid))
-    except Exception:
-        pass
+
+    acted: list[int] = []
+    rec = _read_pid_record(target_pid_path)
+    if rec is not None:
+        old_pid = int(rec["pid"])
+        if old_pid not in skip_pids and psutil.pid_exists(old_pid):
+            rec_mode = rec.get("mode") or mode
+            rec_path = rec.get("path") or target_path
+            if rec_mode == mode and _norm_abs_path(rec_path) == target_path:
+                try:
+                    proc = psutil.Process(old_pid)
+                    if _is_verified_instance_process(proc, mode, target_path, rec.get("create_time")):
+                        sentinel = _pid_stop_sentinel_path(old_pid, target_pid_path)
+                        try:
+                            with open(sentinel, "w", encoding="utf-8") as sf:
+                                sf.write(str(my_pid))
+                        except Exception:
+                            pass
+                        _send_wm_close_to_pid(old_pid)
+                        try:
+                            proc.wait(timeout=max(0.05, float(grace_timeout)))
+                        except psutil.TimeoutExpired:
+                            try:
+                                if _is_verified_instance_process(proc, mode, target_path, rec.get("create_time")):
+                                    proc.terminate()
+                                    proc.wait(timeout=max(0.1, float(terminate_timeout)))
+                            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+                                pass
+                        finally:
+                            try:
+                                if os.path.exists(sentinel):
+                                    os.remove(sentinel)
+                            except Exception:
+                                pass
+                        acted.append(old_pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    pass
+
+    if write_pid:
+        _write_pid_record(target_pid_path)
+    return acted
+
+
+def _sanitize_config_for_disk(cfg: dict) -> dict:
+    """Return a deep copy safe for JSON persistence (never persists plaintext WAQI token)."""
+    clean = copy.deepcopy(cfg)
+    w = clean.get("weather")
+    if isinstance(w, dict):
+        w.pop("waqi_token", None)
+    return clean
+
+
+def _normalize_cfg_calendars(cfg: dict, legacy_ical_urls: Any = None) -> list[dict]:
+    local_col = normalize_color_hex(cfg.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
+    cfg["local_calendar_color"] = local_col
+    norm = normalize_calendar_configs(
+        cfg.get("calendars", []),
+        legacy_ical_urls=legacy_ical_urls,
+        local_color=local_col,
+    )
+    cfg["calendars"] = norm
+    return norm
 
 
 def load_config() -> dict:
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    legacy_ical_urls = None
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 user_cfg = json.load(f)
-            for k, v in user_cfg.items():
-                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                    cfg[k].update(v)
-                elif k in cfg:
-                    cfg[k] = v
-            # Migrate legacy ical_urls if calendars is empty
-            if not cfg.get("calendars") and user_cfg.get("ical_urls"):
-                cfg["calendars"] = [
-                    {"name": f"Lịch {i + 1}", "url": u, "enabled": True}
-                    for i, u in enumerate(user_cfg["ical_urls"])
-                    if str(u).strip()
-                ]
+            if isinstance(user_cfg, dict):
+                legacy_ical_urls = user_cfg.get("ical_urls")
+                for k, v in user_cfg.items():
+                    if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                        cfg[k].update(v)
+                    elif k in cfg:
+                        cfg[k] = v
+                if isinstance(cfg.get("weather"), dict):
+                    cfg["weather"].pop("waqi_token", None)
         except Exception:
             pass
+    if "lock_position" not in cfg:
+        cfg["lock_position"] = False
+    if "edge_snap" not in cfg:
+        cfg["edge_snap"] = True
+    _normalize_cfg_calendars(cfg, legacy_ical_urls=legacy_ical_urls if not cfg.get("calendars") else None)
     return cfg
 
 
 def save_config(cfg: dict) -> None:
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    """Single centralized atomic, thread-safe config save (never writes plaintext waqi_token)."""
+    clean = _sanitize_config_for_disk(cfg)
+    parent = os.path.dirname(CONFIG_PATH) or BASE_DIR
+    with _CONFIG_SAVE_LOCK:
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(clean, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+            raise
 
 
 def _prepare_for_tk(rgba_img: Image.Image, with_transparency: bool = True) -> Image.Image:
@@ -550,7 +963,13 @@ def _prepare_for_tk(rgba_img: Image.Image, with_transparency: bool = True) -> Im
 class ESLDeskWidget:
     def __init__(self) -> None:
         _enable_dpi_awareness()
+        self._config_lock = threading.Lock()
+        self._config_gen = 0
         self.cfg = load_config()
+        try:
+            self._waqi_token, self._waqi_storage = load_waqi_token()
+        except Exception:
+            self._waqi_token, self._waqi_storage = "", "none"
         self.calendar_client = CalendarClient()
         self.weather_client = WeatherClient()
         self.sys_monitor = SystemMonitor()
@@ -571,9 +990,11 @@ class ESLDeskWidget:
         self.last_screen: Image.Image | None = None
         self._photo: ImageTk.PhotoImage | None = None
         self._detail_win: tk.Toplevel | None = None
+        self._aqi_detail_win: tk.Toplevel | None = None
         self._detail_key: tuple[str, object] | None = None
         self._settings_win: tk.Toplevel | None = None
         self._settings_logo_sync = None
+        self._settings_lock_sync = None
         self._preview_style: str | None = None
         self._preview_theme: str | None = None
         self._preview_scale: float | None = None
@@ -593,6 +1014,26 @@ class ESLDeskWidget:
         self._notified_reminders: set[str] = set()
         self._snooze_reminders: dict[str, tuple[datetime, CalendarEvent]] = {}
         self._last_fg: int | None = None
+        self._suppress_z_order_until: float = 0.0
+
+        self._is_visible: bool = True
+        self._widget_repaint_count: int = 0
+        self._needs_redraw_on_show: bool = False
+        self._sys_paused_while_hidden: bool = False
+        self._sys_chart_after_id: str | None = None
+        self._sys_info_after_id: str | None = None
+        self._sys_chart_expanded: bool = False
+        self._last_face_sig: tuple | None = None
+        self._last_rendered_date: date | None = None
+        self._after_lock = threading.Lock()
+        self._after_ids: set[str] = set()
+        self._closing: bool = False
+
+        self._tray_queue: queue.Queue[str] = queue.Queue()
+        self._tray: TrayManager | None = None
+        self._tray_available: bool = False
+        self._tray_error: str = ""
+        self._tray_poll_after_id: str | None = None
 
         self._refresh_lock = threading.Lock()
         self._sys_lock = threading.Lock()
@@ -604,31 +1045,21 @@ class ESLDeskWidget:
         self.root = tk.Tk()
         self.root.title("desk-widget")
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
-        if IS_MACOS:
-            try:
-                self.root.createcommand("::tk::mac::Quit", self.quit)
-            except Exception:
-                pass
         _set_window_icon(self.root, _active_icon_path(self.cfg))
         self.root.overrideredirect(True)
-        self._mac_transparent = False
-        if IS_MACOS:
-            try:
-                self.root.wm_attributes("-transparent", True)
-                self.root.configure(bg=TRANSPARENT_KEY)
-                self._mac_transparent = True
-            except tk.TclError:
-                self.root.configure(bg="#E6E6E2")
-        else:
-            self.root.configure(bg=TRANSPARENT_KEY)
-            try:
-                self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
-            except tk.TclError:
-                pass
+        self.root.configure(bg=TRANSPARENT_KEY)
+        try:
+            self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
+        except tk.TclError:
+            pass
         self.root.wm_attributes("-topmost", bool(self.cfg.get("always_on_top", False)))
 
-        lbl_bg = TRANSPARENT_KEY if (not IS_MACOS or self._mac_transparent) else "#E6E6E2"
-        self.label = tk.Label(self.root, bg=lbl_bg, bd=0, highlightthickness=0, cursor="fleur")
+        self.var_lock_position = tk.BooleanVar(value=bool(self.cfg.get("lock_position", False)))
+        self.var_topmost = tk.BooleanVar(value=bool(self.cfg.get("always_on_top", False)))
+
+        lbl_bg = TRANSPARENT_KEY
+        default_cur = "arrow" if self._is_position_locked() else "fleur"
+        self.label = tk.Label(self.root, bg=lbl_bg, bd=0, highlightthickness=0, cursor=default_cur)
         self.label.pack()
 
         self.label.bind("<ButtonPress-1>", self._on_drag_start)
@@ -637,12 +1068,10 @@ class ESLDeskWidget:
         self.label.bind("<Motion>", self._on_hover)
         self.label.bind("<Double-Button-1>", self._on_double_click)
         self.label.bind("<Button-3>", self._show_menu)
-        if IS_MACOS:
-            self.label.bind("<Button-2>", self._show_menu)
-            self.label.bind("<Control-Button-1>", self._show_menu)
-        self.root.bind("<FocusOut>", lambda _e: self.root.after(40, self._apply_z_order))
-        self.root.bind("<Leave>", lambda _e: self.root.after(150, self._apply_z_order))
+        self.root.bind("<FocusOut>", lambda _e: self._after(40, self._apply_z_order))
+        self.root.bind("<Leave>", lambda _e: self._after(150, self._apply_z_order))
 
+        self._init_tray()
         self._build_menu()
         try:
             _w0 = self.cfg.get("weather") or {}
@@ -653,25 +1082,358 @@ class ESLDeskWidget:
             set_autostart(True, _active_icon_path(self.cfg))
         self._render_initial_placeholder()
         self._position_window()
-        self.root.after(120, self._apply_z_order)
-        self.root.after(500, self._z_order_watchdog)
+        if (
+            self._is_position_locked()
+            and self.cfg.get("window_x") is not None
+            and self.cfg.get("window_y") is not None
+        ):
+            self._after(150, self._reassert_locked_position)
+        self._after(120, self._apply_z_order)
+        self._after(500, self._z_order_watchdog)
 
         self.trigger_refresh(force_weather=True)
         self._schedule_next_refresh()
         self._schedule_sys_refresh()
         self._schedule_reminder_check()
         self._last_observed_dark: bool | None = None
-        self.root.after(3000, self._theme_watchdog)
+        self._after(3000, self._theme_watchdog)
         self._notified_update_ver: str | None = None
-        self.root.after(5000, lambda: self._check_updates_async(silent=True))
+        self._after(5000, lambda: self._check_updates_async(silent=True))
+
+    def _after(self, delay_ms: int, callback) -> str | None:
+        if self._closing or self._exiting:
+            return None
+        aid_holder: list[str] = []
+        done_flag = [False]
+
+        def _wrapped() -> None:
+            with self._after_lock:
+                done_flag[0] = True
+                if aid_holder:
+                    self._after_ids.discard(aid_holder[0])
+            if self._closing or self._exiting:
+                return
+            callback()
+
+        try:
+            aid = self.root.after(int(delay_ms), _wrapped)
+        except Exception:
+            return None
+        with self._after_lock:
+            aid_holder.append(aid)
+            if not done_flag[0]:
+                self._after_ids.add(aid)
+        return aid
+
+    def _cancel_after(self, aid: str | None) -> None:
+        if not aid:
+            return
+        with self._after_lock:
+            self._after_ids.discard(aid)
+        try:
+            self.root.after_cancel(aid)
+        except Exception:
+            pass
+
+    def _cancel_all_after(self) -> None:
+        with self._after_lock:
+            pending = list(self._after_ids)
+            self._after_ids.clear()
+        for aid in pending:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._cancel_sys_chart_timer()
+        self._cancel_sys_info_timer()
+        self._cancel_after(self._tray_poll_after_id)
+        self._tray_poll_after_id = None
+
+    def _snapshot_config(self) -> dict:
+        with self._config_lock:
+            return copy.deepcopy(self.cfg)
+
+    def _update_config(self, mutator=None, *, persist: bool = True, bump_gen: bool = False) -> dict:
+        """Single centralized thread-safe config update & atomic persist entrypoint."""
+        with self._config_lock:
+            if mutator is not None:
+                mutator(self.cfg)
+            if bump_gen:
+                self._config_gen += 1
+            snap = copy.deepcopy(self.cfg)
+        if persist:
+            save_config(snap)
+        return snap
+
+    def _get_config_gen(self) -> int:
+        with self._config_lock:
+            return self._config_gen
+
+    def _calendar_render_meta(self, cfg_snap: dict | None = None) -> tuple[list[str], str]:
+        c = cfg_snap if cfg_snap is not None else self.cfg
+        local_col = normalize_color_hex(c.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
+        cals = c.get("calendars", [])
+        source_order = [
+            str(item.get("id") or "")
+            for item in cals
+            if isinstance(item, dict) and item.get("enabled", True) and str(item.get("id") or "")
+        ]
+        return (source_order, local_col)
+
+    def _is_position_locked(self) -> bool:
+        return bool(self.cfg.get("lock_position", False))
+
+    def _set_lock_position(self, locked: bool, *, source: str = "widget") -> None:
+        """Apply & save lock_position immediately (capturing live coords when locking) and sync tray, menu, and open Settings."""
+        val = bool(locked)
+        nx: int | None = None
+        ny: int | None = None
+        if val:
+            try:
+                self.root.update_idletasks()
+                x = int(self.root.winfo_x())
+                y = int(self.root.winfo_y())
+                w = max(1, int(self.root.winfo_width() or self.root.winfo_reqwidth()))
+                h = max(1, int(self.root.winfo_height() or self.root.winfo_reqheight()))
+                nx, ny = clamp_rect_to_visible_work_area(x, y, w, h, hwnd=self._window_hwnd(self.root))
+            except Exception:
+                nx, ny = None, None
+
+        def _mut(c: dict) -> None:
+            c["lock_position"] = val
+            if val and nx is not None and ny is not None:
+                c["window_x"] = nx
+                c["window_y"] = ny
+
+        self._update_config(_mut, persist=True)
+        if hasattr(self, "var_lock_position"):
+            try:
+                if bool(self.var_lock_position.get()) != val:
+                    self.var_lock_position.set(val)
+            except Exception:
+                pass
+        if self._settings_lock_sync is not None:
+            try:
+                self._settings_lock_sync(val)
+            except Exception:
+                pass
+        try:
+            self.label.configure(cursor="arrow" if val else "fleur")
+        except Exception:
+            pass
+        self._sync_tray_state()
+
+    def _reassert_locked_position(self) -> None:
+        """Re-apply saved (window_x, window_y) clamped to rcWork after initial DPI layout settles."""
+        if self._closing or self._exiting or not self._is_position_locked():
+            return
+        sx = self.cfg.get("window_x")
+        sy = self.cfg.get("window_y")
+        if sx is None or sy is None:
+            return
+        try:
+            self.root.update_idletasks()
+            w = max(1, int(self.root.winfo_width() or self.root.winfo_reqwidth()))
+            h = max(1, int(self.root.winfo_height() or self.root.winfo_reqheight()))
+            nx, ny = clamp_rect_to_visible_work_area(int(sx), int(sy), w, h, hwnd=self._window_hwnd(self.root))
+            self.root.geometry(f"+{nx}+{ny}")
+        except Exception:
+            pass
+
+    def _toggle_lock_position(self) -> None:
+        self._set_lock_position(not self._is_position_locked(), source="toggle")
+
+    def _window_hwnd(self, win: tk.Misc | None = None) -> int | None:
+        if not IS_WINDOWS or _USER32 is None:
+            return None
+        target = win or self.root
+        try:
+            hwnd = _USER32.GetAncestor(target.winfo_id(), GA_ROOT) or target.winfo_id()
+            return int(hwnd) if hwnd else None
+        except Exception:
+            return None
+
+    def _clamp_widget_to_visible(self) -> None:
+        """Ensure widget remains inside visible monitor work area even if locked or snap is off."""
+        try:
+            self.root.update_idletasks()
+            x = int(self.root.winfo_x())
+            y = int(self.root.winfo_y())
+            w = max(1, int(self.root.winfo_width() or self.root.winfo_reqwidth()))
+            h = max(1, int(self.root.winfo_height() or self.root.winfo_reqheight()))
+            nx, ny = clamp_rect_to_visible_work_area(x, y, w, h, hwnd=self._window_hwnd(self.root))
+            if (nx, ny) != (x, y):
+                self.root.geometry(f"+{nx}+{ny}")
+                self._update_config(
+                    lambda c: (c.__setitem__("window_x", nx), c.__setitem__("window_y", ny)),
+                    persist=True,
+                )
+        except Exception:
+            pass
+
+    def _init_tray(self) -> None:
+        try:
+            self._tray = TrayManager(
+                on_event_queue=self._tray_queue,
+                icon_path=_active_icon_path(self.cfg),
+                lang=self._lang(),
+                visible=self._is_visible,
+                locked=self._is_position_locked(),
+            )
+            ok = bool(self._tray.start())
+            self._tray_available = ok and bool(self._tray.is_available)
+            self._tray_error = str(getattr(self._tray, "last_error", "") or "")
+        except Exception as exc:
+            self._tray = None
+            self._tray_available = False
+            self._tray_error = str(exc)
+        self._schedule_tray_poll()
+
+    def _sync_tray_state(self) -> None:
+        if self._tray is None:
+            return
+        try:
+            self._tray.update_state(
+                visible=self._is_visible,
+                locked=self._is_position_locked(),
+                lang=self._lang(),
+            )
+        except Exception:
+            pass
+
+    def _schedule_tray_poll(self) -> None:
+        self._cancel_after(self._tray_poll_after_id)
+        if self._closing or self._exiting:
+            return
+        try:
+            self._tray_poll_after_id = self._after(120, self._drain_tray_queue)
+        except Exception:
+            self._tray_poll_after_id = None
+
+    def _drain_tray_queue(self) -> None:
+        if self._closing or self._exiting:
+            return
+        while True:
+            try:
+                ev = self._tray_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_tray_event(str(ev))
+        self._schedule_tray_poll()
+
+    def _handle_tray_event(self, event_name: str) -> None:
+        if self._closing or self._exiting:
+            return
+        if event_name == "toggle_visible":
+            if self._is_visible:
+                self._hide_widget()
+            else:
+                self._show_widget()
+        elif event_name == "refresh_now":
+            self.trigger_refresh(force_weather=True)
+        elif event_name == "open_settings":
+            self.open_settings()
+        elif event_name == "toggle_lock":
+            self._toggle_lock_position()
+        elif event_name == "quit":
+            self.quit()
+        elif event_name == "tray_lost":
+            self._tray_available = False
+            self._tray_error = "tray_lost"
+            self._build_menu()
+            if not self._is_visible:
+                self._show_widget()
+
+    def _hide_widget(self) -> None:
+        """Hide widget cleanly (distinct from send-to-back); requires available tray backend."""
+        if not self._tray_available:
+            return
+        if not self._is_visible:
+            return
+        self._is_visible = False
+        self._sys_paused_while_hidden = True
+        self._cancel_sys_chart_timer()
+        self._cancel_sys_info_timer()
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        self._sync_tray_state()
+        self._build_menu()
+
+    def _show_widget(self) -> None:
+        """Restore widget and lift cleanly WITHOUT mutating always_on_top or fighting z-order."""
+        was_hidden = not self._is_visible
+        self._is_visible = True
+        self._suppress_z_order_until = time.monotonic() + 1.5
+        if was_hidden and self._sys_paused_while_hidden:
+            self._sys_paused_while_hidden = False
+            try:
+                self.sys_monitor.reset_net_baseline(mark_gap=True)
+            except Exception:
+                pass
+        try:
+            self.root.deiconify()
+            self._clamp_widget_to_visible()
+            self.root.lift()
+            if IS_WINDOWS and _USER32 is not None:
+                hwnd = self._window_hwnd(self.root)
+                if hwnd:
+                    flags = SWP_NOMOVE | SWP_NOSIZE
+                    target_z = HWND_TOPMOST if bool(self.cfg.get("always_on_top", False)) else HWND_NOTOPMOST
+                    _USER32.SetWindowPos(hwnd, target_z, 0, 0, 0, 0, flags)
+                    _USER32.SetWindowPos(hwnd, wintypes.HWND(0), 0, 0, 0, 0, flags)
+        except Exception:
+            pass
+        if was_hidden or self._needs_redraw_on_show:
+            self._needs_redraw_on_show = False
+            latest_s = self.sys_monitor.latest()
+            if latest_s is not None:
+                self._last_stats = latest_s
+            self._redraw_from_state()
+        self._sync_tray_state()
+        self._build_menu()
 
     def _lang(self) -> str:
         return "en" if str(self.cfg.get("language", "vi")).strip().lower() == "en" else "vi"
 
     def _build_menu(self) -> None:
         is_en = self._lang() == "en"
+        if hasattr(self, "var_lock_position"):
+            try:
+                self.var_lock_position.set(self._is_position_locked())
+            except Exception:
+                pass
+        old_menu = getattr(self, "menu", None)
+        if old_menu is not None:
+            try:
+                if old_menu.winfo_exists():
+                    old_menu.destroy()
+            except Exception:
+                pass
         self.menu = tk.Menu(self.root, tearoff=0)
 
+        if self._is_visible:
+            hide_lbl = "Hide widget" if is_en else "Ẩn widget"
+            if not self._tray_available:
+                hide_lbl += " (tray unavailable)" if is_en else " (khay không khả dụng)"
+            self.menu.add_command(
+                label=hide_lbl,
+                command=self._hide_widget,
+                state="normal" if self._tray_available else "disabled",
+            )
+        else:
+            self.menu.add_command(
+                label="Show widget" if is_en else "Hiện widget",
+                command=self._show_widget,
+            )
+
+        self.menu.add_checkbutton(
+            label="Lock position" if is_en else "Khóa vị trí",
+            variable=self.var_lock_position,
+            command=lambda: self._set_lock_position(bool(self.var_lock_position.get()), source="menu"),
+        )
+        self.menu.add_separator()
         self.menu.add_command(
             label="Refresh now" if is_en else "Làm mới ngay",
             command=lambda: self.trigger_refresh(force_weather=True),
@@ -737,11 +1499,25 @@ class ESLDeskWidget:
     def _render_initial_placeholder(self) -> None:
         now = self._active_now()
         tz_name = str(self.cfg.get("timezone", "Asia/Ho_Chi_Minh"))
-        local_ics = local_events_to_ics(list(self.cfg.get("local_events", [])), tz_name=tz_name)
+        local_col = normalize_color_hex(self.cfg.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
+        local_ics = local_events_to_ics(
+            list(self.cfg.get("local_events", [])),
+            tz_name=tz_name,
+            source_id=LOCAL_CALENDAR_ID,
+            source_color=local_col,
+        )
         has_cals = any(c.get("enabled", True) and str(c.get("url", "")).strip() for c in self.cfg.get("calendars", []))
         if local_ics:
             cal = parse_ics_for_date(
-                [("Personal" if self._lang() == "en" else "Nhắc riêng", local_ics)],
+                [
+                    {
+                        "name": "Personal" if self._lang() == "en" else "Nhắc riêng",
+                        "text": local_ics,
+                        "source_id": LOCAL_CALENDAR_ID,
+                        "source_color": local_col,
+                        "source_kind": "local",
+                    }
+                ],
                 now=now,
                 tz_name=tz_name,
                 view_year=self.view_year,
@@ -753,7 +1529,7 @@ class ESLDeskWidget:
         weather = WeatherData(
             city=w_cfg["city"],
             current_temp=0,
-            current_desc="Đang tải...",
+            current_desc="Loading..." if self._lang() == "en" else "Đang tải...",
             current_icon="cloud",
             today_min=0,
             today_max=0,
@@ -763,10 +1539,15 @@ class ESLDeskWidget:
         )
         self._last_cal = cal
         self._last_weather = weather
-        self._last_stats = self.sys_monitor.read(include_cpu_temp=False)
+        self._last_stats = self.sys_monitor.latest() or self.sys_monitor.read(include_cpu_temp=False, record_history=False)
         self._redraw_from_state(now=now)
 
     def _redraw_from_state(self, now: datetime | None = None) -> None:
+        if self._closing or self._exiting:
+            return
+        if not self._is_visible:
+            self._needs_redraw_on_show = True
+            return
         if self._last_cal is None or self._last_weather is None or self._last_stats is None:
             return
         if now is None:
@@ -784,6 +1565,8 @@ class ESLDeskWidget:
         eff_bg_ox = float(getattr(self, "_preview_bg_offset_x", None) if getattr(self, "_preview_bg_offset_x", None) is not None else self.cfg.get("bg_offset_x", 0.0))
         eff_bg_oy = float(getattr(self, "_preview_bg_offset_y", None) if getattr(self, "_preview_bg_offset_y", None) is not None else self.cfg.get("bg_offset_y", 0.0))
         eff_bg_op = float(getattr(self, "_preview_bg_opacity", None) if getattr(self, "_preview_bg_opacity", None) is not None else self.cfg.get("bg_opacity", 0.55))
+        source_order, local_col = self._calendar_render_meta()
+        lang_cur = self._lang()
         img, hits, screen, th, sys_cache = render_widget_cached(
             self._last_cal,
             self._last_weather,
@@ -793,7 +1576,7 @@ class ESLDeskWidget:
             theme_mode=effective_theme,
             style=eff_style,
             temp_unit=str(self.cfg.get("temp_unit", "C")),
-            lang=self._lang(),
+            lang=lang_cur,
             logo_path=self._resolve_header_logo_path(),
             bg_path=self._resolve_widget_bg_path(),
             show_esl_frame=False,
@@ -810,28 +1593,186 @@ class ESLDeskWidget:
             bg_offset_x=eff_bg_ox,
             bg_offset_y=eff_bg_oy,
             bg_opacity=eff_bg_op,
+            source_order=source_order,
+            local_calendar_color=local_col,
+            dot_color_mode=str(self.cfg.get("dot_color_mode", "auto")),
+            lunar_dot_color=str(self.cfg.get("lunar_dot_color", "")),
         )
+        prev_scale = getattr(self, "_last_rendered_scale", None)
+        self._last_rendered_scale = float(eff_scale)
         self._sys_cache = sys_cache
         self._last_sys_sig = self._stats_sig(self._last_stats)
         self._active_theme = th
         self._last_observed_dark = th.is_dark
+        self._last_rendered_date = now.date()
+        self._last_face_sig = self._face_state_sig(now, resolved_theme=th)
         self._hit_map = hits
         self.last_screen = screen
         self._apply_image(img)
-        if not self.cfg.get("always_on_top", False):
-            self.root.after(20, self._apply_z_order)
-        if (
-            self._detail_win is not None
-            and self._detail_win.winfo_exists()
-            and self._detail_key is not None
-            and self._detail_key[0] == "weather"
-            and getattr(self._detail_win, "_popup_style_key", None) != (th.style, th.is_dark)
-            and self._last_weather is not None
-        ):
-            target_d = self._detail_key[1]
-            fc_match = next((d for d in self._last_weather.weekly if d.date_obj == target_d), None)
+        if prev_scale is not None and abs(float(eff_scale) - float(prev_scale)) > 1e-4:
+            self._after(20, self._clamp_widget_to_visible)
+        if not self.cfg.get("always_on_top", False) and time.monotonic() >= self._suppress_z_order_until:
+            self._after(20, self._apply_z_order)
+        self._sync_open_detail_popup_theme_lang(th, lang_cur)
+
+    def _sync_open_detail_popup_theme_lang(self, th: ThemePalette, lang_cur: str) -> None:
+        if self._detail_win is None or self._detail_key is None:
+            return
+        try:
+            if not self._detail_win.winfo_exists():
+                return
+        except Exception:
+            return
+        want_key = (th.style, th.is_dark, lang_cur)
+        cur_key = getattr(self._detail_win, "_popup_style_key", None)
+        if cur_key == want_key:
+            return
+        kind, payload = self._detail_key
+        if kind == "weather" and self._last_weather is not None:
+            fc_match = self._find_weather_day(self._last_weather, payload)
             if fc_match is not None:
-                self.root.after(10, lambda df=fc_match: self._open_weather_detail_popup(df))
+                self._after(10, lambda df=fc_match: self._open_weather_detail_popup(df))
+        elif kind == "cal" and isinstance(payload, date):
+            self._after(10, lambda td=payload: self._open_day_detail_popup(td))
+        elif kind == "sys" and isinstance(payload, str):
+            keep_chart = bool(self._sys_chart_expanded)
+            self._after(10, lambda k=payload, ch=keep_chart: self._open_system_detail_popup(k, expand_chart=ch))
+
+    @staticmethod
+    def _find_weather_day(weather: WeatherData | None, target_d: object) -> DayForecast | None:
+        if weather is None:
+            return None
+        for d in list(getattr(weather, "weekly", []) or []):
+            if d.date_obj == target_d:
+                return d
+        for d in list(getattr(weather, "next_weekly", []) or []):
+            if d.date_obj == target_d:
+                return d
+        return None
+
+    def _face_state_sig(self, now: datetime, resolved_theme: ThemePalette | None = None) -> tuple:
+        """Signature of visible widget face content (excludes clock HH:MM so ticks skip redraws)."""
+        eff_style = str(getattr(self, "_preview_style", None) or self.cfg.get("style", "serif"))
+        eff_theme = str(getattr(self, "_preview_theme", None) or self.cfg.get("theme", "auto"))
+        if resolved_theme is None:
+            resolved_theme = resolve_theme(eff_theme, now=now, style=eff_style)
+        eff_scale = getattr(self, "_preview_scale", None)
+        if eff_scale is None:
+            eff_scale = float(self.cfg.get("scale", 1.0))
+        eff_align = str(getattr(self, "_preview_align", None) or self.cfg.get("owner_align", "center"))
+        eff_logo_pos = str(getattr(self, "_preview_logo_pos", None) or self.cfg.get("logo_pos", "before_title"))
+        eff_bg_pos = str(getattr(self, "_preview_bg_pos", None) or self.cfg.get("bg_pos", "cover"))
+        eff_bg_tone = str(getattr(self, "_preview_bg_tone", None) or self.cfg.get("bg_tone", "original"))
+        eff_bg_zoom = getattr(self, "_preview_bg_zoom", None)
+        if eff_bg_zoom is None:
+            eff_bg_zoom = float(self.cfg.get("bg_zoom", 1.0))
+        eff_bg_ox = getattr(self, "_preview_bg_offset_x", None)
+        if eff_bg_ox is None:
+            eff_bg_ox = float(self.cfg.get("bg_offset_x", 0.0))
+        eff_bg_oy = getattr(self, "_preview_bg_offset_y", None)
+        if eff_bg_oy is None:
+            eff_bg_oy = float(self.cfg.get("bg_offset_y", 0.0))
+        eff_bg_op = getattr(self, "_preview_bg_opacity", None)
+        if eff_bg_op is None:
+            eff_bg_op = float(self.cfg.get("bg_opacity", 0.55))
+
+        cal = self._last_cal
+        cal_sig: tuple = ()
+        if cal is not None:
+            ev_t = tuple(
+                (
+                    ev.title,
+                    ev.start,
+                    ev.end,
+                    ev.is_all_day,
+                    ev.is_done,
+                    ev.is_ongoing,
+                    ev.calendar_name,
+                    ev.source_id,
+                    ev.source_color,
+                    ev.conference_url,
+                )
+                for ev in (cal.events_today or [])
+            )
+            ev_u = tuple(
+                (ev.title, ev.start, ev.end, ev.is_all_day, ev.calendar_name, ev.source_id, ev.source_color)
+                for ev in (cal.upcoming_events or [])
+            )
+            by_day = tuple(
+                sorted(
+                    (d_k, tuple((e.title, e.source_id, e.source_color) for e in ev_list))
+                    for d_k, ev_list in (getattr(cal, "events_by_date", None) or {}).items()
+                )
+            )
+            cal_sig = (ev_t, ev_u, cal.done_count, cal.has_urls, by_day)
+
+        wx = self._last_weather
+        wx_sig: tuple = ()
+        if wx is not None:
+            wk_sig = tuple(
+                (d.date_obj, d.weekday, d.temp_min, d.temp_max, d.rain_prob, d.icon, d.desc, d.aqi_max, d.has_aqi)
+                for d in (wx.weekly[:7] if wx.weekly else [])
+            )
+            wx_sig = (
+                wx.city,
+                wx.current_temp,
+                wx.current_icon,
+                wx.current_desc,
+                bool(getattr(wx, "current_is_day", True)),
+                wx.today_min,
+                wx.today_max,
+                wx.today_rain_prob,
+                wx.current_us_aqi,
+                round(float(wx.current_uv or 0.0), 1),
+                wx.error,
+                wk_sig,
+            )
+
+        return (
+            now.date(),
+            resolved_theme.style,
+            resolved_theme.is_dark,
+            self._lang(),
+            str(self.cfg.get("temp_unit", "C")).upper(),
+            str(self.cfg.get("owner_name", "Desk Widget")),
+            eff_align,
+            round(float(eff_scale), 3),
+            self._resolve_header_logo_path(),
+            self._resolve_widget_bg_path(),
+            eff_logo_pos,
+            eff_bg_pos,
+            eff_bg_tone,
+            round(float(eff_bg_zoom), 3),
+            round(float(eff_bg_ox), 3),
+            round(float(eff_bg_oy), 3),
+            round(float(eff_bg_op), 3),
+            self.view_year,
+            self.view_month,
+            self.selected_date,
+            self.selected_weather_date,
+            tuple(self._calendar_render_meta()[0]),
+            self._calendar_render_meta()[1],
+            str(self.cfg.get("dot_color_mode", "auto")),
+            str(self.cfg.get("lunar_dot_color", "")),
+            cal_sig,
+            wx_sig,
+        )
+
+    def _maybe_redraw_for_tick(self, now: datetime | None = None) -> bool:
+        """Skip full widget face redraw on ordinary minute changes; redraw on date rollover or data/theme change."""
+        if self._closing or self._exiting:
+            return False
+        if not self._is_visible:
+            self._needs_redraw_on_show = True
+            return False
+        if self._last_cal is None or self._last_weather is None or self._last_stats is None:
+            return False
+        if now is None:
+            now = self._active_now()
+        if self._last_face_sig is not None and self._face_state_sig(now) == self._last_face_sig:
+            return False
+        self._redraw_from_state(now=now)
+        return True
 
     @staticmethod
     def _stats_sig(stats: SystemStats | None) -> tuple | None:
@@ -845,48 +1786,65 @@ class ESLDeskWidget:
             round((stats.gpu_vram_used_mb or 0) / 1024.0, 1) if stats.gpu_vram_used_mb is not None else None,
             stats.cpu_temp_c,
             stats.gpu_temp_c,
+            quantize_net_bps(getattr(stats, "net_down_bytes_per_sec", None)),
+            quantize_net_bps(getattr(stats, "net_up_bytes_per_sec", None)),
         )
 
     def _theme_watchdog(self) -> None:
+        if self._closing or self._exiting:
+            return
         try:
             mode = str(self.cfg.get("theme", "auto")).strip().lower()
             if mode in ("system", "os", "auto") and self._last_cal is not None:
                 now = self._active_now()
                 cur_dark = is_system_dark_mode() if mode in ("system", "os") else auto_is_dark(now)
                 if self._last_observed_dark is not None and cur_dark != self._last_observed_dark:
-                    self._redraw_from_state(now=now)
+                    self._last_observed_dark = cur_dark
+                    if self._is_visible:
+                        self._redraw_from_state(now=now)
+                    else:
+                        self._needs_redraw_on_show = True
                 else:
                     self._last_observed_dark = cur_dark
         except Exception:
             pass
-        try:
-            self.root.after(3000, self._theme_watchdog)
-        except Exception:
-            pass
+        self._after(3000, self._theme_watchdog)
 
     def _position_window(self) -> None:
         self.root.update_idletasks()
-        w = self.root.winfo_reqwidth()
-        h = self.root.winfo_reqheight()
+        w = max(1, self.root.winfo_reqwidth())
+        h = max(1, self.root.winfo_reqheight())
         x = self.cfg.get("window_x")
         y = self.cfg.get("window_y")
         if x is None or y is None:
-            sw = self.root.winfo_screenwidth()
-            sh = self.root.winfo_screenheight()
-            x = max(10, sw - w - 24)
-            y = max(38 if IS_MACOS else 10, sh - h - 64)
+            wa_l, wa_t, wa_r, wa_b = get_work_area_for_rect(0, 0, w, h, hwnd=self._window_hwnd(self.root))
+            x = max(wa_l + 10, wa_r - w - 24)
+            y = max(wa_t + 10, wa_b - h - 24)
+        else:
+            x, y = clamp_rect_to_visible_work_area(int(x), int(y), w, h, hwnd=self._window_hwnd(self.root))
         self.root.geometry(f"+{int(x)}+{int(y)}")
 
     def _apply_image(self, rgba_img: Image.Image) -> None:
+        if self._closing or self._exiting or not self._is_visible:
+            self._needs_redraw_on_show = True
+            return
         use_alpha = is_modern_desktop_style(getattr(self, "_active_theme", PAPER_SERIF_LIGHT))
-        img_for_tk = (
-            rgba_img
-            if (IS_MACOS and self._mac_transparent)
-            else _prepare_for_tk(rgba_img, with_transparency=use_alpha)
-        )
-        new_photo = ImageTk.PhotoImage(img_for_tk)
+        img_for_tk = _prepare_for_tk(rgba_img, with_transparency=use_alpha)
+        sig = (img_for_tk.mode, img_for_tk.size)
+        cur_photo = getattr(self, "_photo", None)
+        cur_sig = getattr(self, "_photo_sig", None)
+        if cur_photo is not None and cur_sig == sig:
+            try:
+                cur_photo.paste(img_for_tk)
+                self._widget_repaint_count += 1
+                return
+            except Exception:
+                pass
+        new_photo = ImageTk.PhotoImage(img_for_tk, master=self.root)
         self.label.configure(image=new_photo)
         self._photo = new_photo
+        self._photo_sig = sig
+        self._widget_repaint_count += 1
 
     def _find_hit(self, x: int, y: int) -> HitRegion | None:
         for h in self._hit_map:
@@ -896,7 +1854,13 @@ class ESLDeskWidget:
 
     def _on_hover(self, event: tk.Event) -> None:
         hit = self._find_hit(event.x, event.y)
-        self.label.configure(cursor="hand2" if hit else "fleur")
+        if hit is not None:
+            cur = "hand2"
+        elif self._is_position_locked():
+            cur = "arrow"
+        else:
+            cur = "fleur"
+        self.label.configure(cursor=cur)
 
     def _on_drag_start(self, event: tk.Event) -> None:
         self._drag_x = event.x
@@ -908,15 +1872,33 @@ class ESLDeskWidget:
         dy = event.y - self._drag_y
         if abs(dx) > 3 or abs(dy) > 3:
             self._moved = True
+        if self._is_position_locked():
+            return
         nx = self.root.winfo_x() + dx
         ny = self.root.winfo_y() + dy
         self.root.geometry(f"+{nx}+{ny}")
 
     def _on_drag_end(self, event: tk.Event) -> None:
         if self._moved:
-            self.cfg["window_x"] = self.root.winfo_x()
-            self.cfg["window_y"] = self.root.winfo_y()
-            save_config(self.cfg)
+            self._moved = False
+            if self._is_position_locked():
+                return
+            x = int(self.root.winfo_x())
+            y = int(self.root.winfo_y())
+            w = max(1, int(self.root.winfo_width() or self.root.winfo_reqwidth()))
+            h = max(1, int(self.root.winfo_height() or self.root.winfo_reqheight()))
+            hwnd = self._window_hwnd(self.root)
+            if bool(self.cfg.get("edge_snap", True)):
+                sx, sy = snap_rect_to_work_area(x, y, w, h, threshold=16, hwnd=hwnd)
+            else:
+                sx, sy = x, y
+            sx, sy = clamp_rect_to_visible_work_area(sx, sy, w, h, hwnd=hwnd)
+            if (sx, sy) != (x, y):
+                self.root.geometry(f"+{sx}+{sy}")
+            self._update_config(
+                lambda c: (c.__setitem__("window_x", sx), c.__setitem__("window_y", sy)),
+                persist=True,
+            )
             return
 
         hit = self._find_hit(event.x, event.y)
@@ -928,6 +1910,28 @@ class ESLDeskWidget:
         if hit is not None:
             return
         self.open_settings()
+
+    def _today_forecast(self) -> DayForecast | None:
+        if self._last_weather is None:
+            return None
+        today_d = self._active_now().date()
+        w = self._last_weather
+        fc_today = next((d for d in w.weekly if d.date_obj == today_d), None)
+        if fc_today is None and w.weekly:
+            fc_today = w.weekly[0]
+        if fc_today is None:
+            fc_today = DayForecast(
+                date_obj=today_d,
+                weekday="",
+                temp_min=w.today_min,
+                temp_max=w.today_max,
+                rain_prob=w.today_rain_prob,
+                icon=w.current_icon,
+                desc=w.current_desc,
+                wind_max_kmh=w.current_wind,
+                weather_code=w.current_code,
+            )
+        return fc_today
 
     def _handle_hit(self, hit: HitRegion) -> None:
         tz_name = self.cfg.get("timezone", "Asia/Ho_Chi_Minh")
@@ -953,24 +1957,19 @@ class ESLDeskWidget:
                 )
             self._redraw_from_state()
             self._open_day_detail_popup(clicked)
-        elif hit.action == "open_weather_today" and self._last_weather is not None:
-            today_d = self._active_now().date()
-            w = self._last_weather
-            fc_today = next((d for d in w.weekly if d.date_obj == today_d), None)
-            if fc_today is None and w.weekly:
-                fc_today = w.weekly[0]
+        elif hit.action == "open_weather_metric" and self._last_weather is not None:
+            fc_today = self._today_forecast()
             if fc_today is None:
-                fc_today = DayForecast(
-                    date_obj=today_d,
-                    weekday="",
-                    temp_min=w.today_min,
-                    temp_max=w.today_max,
-                    rain_prob=w.today_rain_prob,
-                    icon=w.current_icon,
-                    desc=w.current_desc,
-                    wind_max_kmh=w.current_wind,
-                    weather_code=w.current_code,
-                )
+                return
+            metric_kind = str(hit.payload or "aqi").strip().lower()
+            self.selected_date = None
+            self.selected_weather_date = fc_today.date_obj
+            self._redraw_from_state()
+            self._open_weather_detail_popup(fc_today, initial_metric=metric_kind)
+        elif hit.action == "open_weather_today" and self._last_weather is not None:
+            fc_today = self._today_forecast()
+            if fc_today is None:
+                return
             if (
                 self._detail_win is not None
                 and self._detail_win.winfo_exists()
@@ -1032,10 +2031,9 @@ class ESLDeskWidget:
         elif hit.action == "toggle_temp_unit":
             cur_u = str(self.cfg.get("temp_unit", "C")).upper()
             new_u = "F" if cur_u == "C" else "C"
-            self.cfg["temp_unit"] = new_u
+            self._update_config(lambda c: c.__setitem__("temp_unit", new_u), persist=True)
             if hasattr(self, "var_temp_unit"):
                 self.var_temp_unit.set(new_u)
-            save_config(self.cfg)
             self._redraw_from_state()
             if (
                 self._detail_win is not None
@@ -1045,7 +2043,7 @@ class ESLDeskWidget:
                 and self._last_weather is not None
             ):
                 target_d = self._detail_key[1]
-                fc_match = next((d for d in self._last_weather.weekly if d.date_obj == target_d), None)
+                fc_match = self._find_weather_day(self._last_weather, target_d)
                 if fc_match is not None:
                     self._open_weather_detail_popup(fc_match)
         elif hit.action == "open_url" and isinstance(hit.payload, str):
@@ -1060,32 +2058,80 @@ class ESLDeskWidget:
             self._last_cal = self.calendar_client.render_month_from_cache(tz_name, self.view_year, self.view_month)
             self._redraw_from_state()
 
+    def _cancel_sys_chart_timer(self) -> None:
+        if self._sys_chart_after_id is not None:
+            self._cancel_after(self._sys_chart_after_id)
+            self._sys_chart_after_id = None
+
+    def _cancel_sys_info_timer(self) -> None:
+        if self._sys_info_after_id is not None:
+            self._cancel_after(self._sys_info_after_id)
+            self._sys_info_after_id = None
+
+    def _close_aqi_detail_popup(self) -> None:
+        aw = getattr(self, "_aqi_detail_win", None)
+        self._aqi_detail_win = None
+        if aw is not None:
+            try:
+                if aw.winfo_exists():
+                    aw.destroy()
+            except Exception:
+                pass
+
     def _close_detail_popup(self) -> None:
-        if self._detail_win is not None and self._detail_win.winfo_exists():
-            self._detail_win.destroy()
+        self._cancel_sys_chart_timer()
+        self._cancel_sys_info_timer()
+        self._close_aqi_detail_popup()
+        self._sys_chart_expanded = False
+        if self._detail_win is not None:
+            try:
+                if self._detail_win.winfo_exists():
+                    self._detail_win.destroy()
+            except Exception:
+                pass
         self._detail_win = None
         self._detail_key = None
 
-    def _create_popup_window(self, title: str, pop_w: int = 360, pop_h: int = 270) -> tk.Toplevel:
+    def _create_popup_window(
+        self,
+        title: str,
+        pop_w: int = 360,
+        pop_h: int = 270,
+        *,
+        resizable: bool = True,
+        min_w: int | None = None,
+        min_h: int | None = None,
+    ) -> tk.Toplevel:
         self._close_detail_popup()
         th = self._active_theme
+        p = self._dialog_palette(style_override=th.style, theme_override="dark" if th.is_dark else "light")
         win = tk.Toplevel(self.root)
         win.withdraw()
         self._detail_win = win
         win.title(title)
-        win.configure(bg=th.paper, highlightbackground=th.ink, highlightthickness=1)
-        win.resizable(False, False)
+        win.configure(bg=p.shell, highlightbackground=p.border, highlightthickness=1)
+        win.resizable(bool(resizable), bool(resizable))
+        win.minsize(
+            int(min_w if min_w is not None else min(pop_w, 340)),
+            int(min_h if min_h is not None else min(pop_h, 240)),
+        )
 
         wx, wy = self.root.winfo_x(), self.root.winfo_y()
         ww, wh = self.root.winfo_width(), self.root.winfo_height()
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-
-        px = max(10, min(wx + ww - pop_w, sw - pop_w - 12))
+        hwnd = self._window_hwnd(self.root)
+        wa_l, wa_t, wa_r, wa_b = get_work_area_for_rect(wx, wy, max(1, ww), max(1, wh), hwnd=hwnd)
+        px = wx + ww - pop_w
         py = wy + wh + 6
-        if py + pop_h > sh - 44:
-            py = max(10, wy - pop_h - 6)
+        if py + pop_h > wa_b - 6:
+            py = wy - pop_h - 6
+        px, py = clamp_rect_to_visible_work_area(px, py, pop_w, pop_h, hwnd=hwnd)
         win.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
         _set_window_icon(win, _active_icon_path(self.cfg))
+        apply_modern_ttk_style(win, p)
+        if resizable:
+            eff_min_w = int(min_w if min_w is not None else min(pop_w, 340))
+            eff_min_h = int(min_h if min_h is not None else min(pop_h, 240))
+            attach_popup_resize(win, min_w=eff_min_w, min_h=eff_min_h, border_bg=p.shell)
         win.bind("<Escape>", lambda _e: self._close_detail_popup())
         return win
 
@@ -1099,96 +2145,899 @@ class ESLDeskWidget:
 
     def _open_day_detail_popup(self, target_date: date) -> None:
         th = self._active_theme
+        p = self._dialog_palette(style_override=th.style, theme_override="dark" if th.is_dark else "light")
         lang = self._lang()
         is_en = lang == "en"
         wd = (EN_WEEKDAYS if is_en else VN_WEEKDAYS)[target_date.weekday()]
         title_pfx = "Events" if is_en else "Chi tiết lịch"
-        win = self._create_popup_window(f"{title_pfx} — {wd} {target_date.strftime('%d/%m/%Y')}", 370, 280)
+        win = self._create_popup_window(
+            f"{title_pfx} — {wd} {target_date.strftime('%d/%m/%Y')}",
+            460,
+            520,
+            resizable=True,
+            min_w=400,
+            min_h=360,
+        )
         self._detail_key = ("cal", target_date)
+        win._popup_style_key = (th.style, th.is_dark, lang)  # type: ignore[attr-defined]
+        local_col = normalize_color_hex(self.cfg.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
 
-        header = tk.Frame(win, bg=th.paper, padx=12, pady=8)
+        shell = tk.Frame(win, bg=p.shell, padx=10, pady=10)
+        shell.pack(fill="both", expand=True)
+        card = tk.Frame(shell, bg=p.card, highlightbackground=p.border, highlightthickness=1)
+        card.pack(fill="both", expand=True)
+
+        header = tk.Frame(card, bg=p.card, padx=14, pady=10)
         header.pack(fill="x")
+        title_col = tk.Frame(header, bg=p.card)
+        title_col.pack(side="left", fill="x", expand=True)
         tk.Label(
-            header,
+            title_col,
             text=f"{wd}, {target_date.strftime('%d/%m/%Y')}",
-            font=("Segoe UI", 11, "bold"),
-            fg=th.accent,
-            bg=th.paper,
-        ).pack(side="left")
+            font=("Segoe UI", 12, "bold"),
+            fg=p.accent,
+            bg=p.card,
+            anchor="w",
+        ).pack(anchor="w")
+
+        almanac = get_lunar_almanac(target_date)
+        if almanac.supported:
+            leap_badge = (" (Leap)" if is_en else " (Nhuận)") if almanac.is_leap else ""
+            size_tag = f" ({almanac.month_size_code})" if almanac.month_size_code else ""
+            if is_en:
+                lunar_hdr = f"Lunar: {almanac.day} {almanac.month_name_vi}{size_tag}{leap_badge} · Year {almanac.can_chi_year}"
+            else:
+                lunar_hdr = f"{almanac.day} {almanac.month_name_vi}{size_tag}{leap_badge} · Năm {almanac.can_chi_year}"
+            tk.Label(
+                title_col,
+                text=lunar_hdr,
+                font=("Segoe UI", 9, "bold"),
+                fg=p.ink,
+                bg=p.card,
+                anchor="w",
+                wraplength=275,
+                justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+            hol = almanac.holiday_en if is_en else almanac.holiday_vi
+            if hol:
+                hol_badge = tk.Label(
+                    title_col,
+                    text=f"★ {hol}",
+                    font=("Segoe UI", 8, "bold"),
+                    fg=p.tonal_fg,
+                    bg=p.tonal_bg,
+                    padx=6,
+                    pady=2,
+                    anchor="w",
+                )
+                hol_badge.pack(anchor="w", pady=(3, 0))
 
         events = (self._last_cal.events_by_date.get(target_date, []) if self._last_cal else [])
-        ev_cnt_txt = f"{len(events)} event(s)" if is_en else f"{len(events)} sự kiện"
-        ttk.Button(
-            header,
-            text="+ Add reminder" if is_en else "+ Thêm nhắc",
-            command=lambda d=target_date: self._open_event_editor(default_date=d),
-        ).pack(side="right", padx=(8, 0))
-        tk.Label(
-            header,
-            text=ev_cnt_txt,
-            font=("Segoe UI", 9),
-            fg=th.muted,
-            bg=th.paper,
-        ).pack(side="right")
+        hdr_right = tk.Frame(header, bg=p.card)
+        hdr_right.pack(side="right", anchor="n")
+        hdr_btn_row = tk.Frame(hdr_right, bg=p.card)
+        hdr_btn_row.pack(side="top", anchor="e")
 
-        tk.Frame(win, bg=th.ink, height=1).pack(fill="x", padx=12)
+        def _open_dot_colors(selected_tid: str = "__lunar__") -> None:
+            cur_mode = str(self.cfg.get("dot_color_mode", "auto"))
+            cur_lunar = str(self.cfg.get("lunar_dot_color", "") or "#FF2D20")
+            cur_local = normalize_color_hex(self.cfg.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
+            opts: list[dict[str, str]] = [
+                {
+                    "id": "__lunar__",
+                    "label": "Lunar (1st & 15th)" if is_en else "Chấm âm lịch (Mùng 1/Rằm)",
+                    "color": normalize_color_hex(cur_lunar, "#FF2D20"),
+                },
+                {
+                    "id": LOCAL_CALENDAR_ID,
+                    "label": "Personal Reminders" if is_en else "Nhắc riêng",
+                    "color": cur_local,
+                },
+            ]
+            for c_item in normalize_calendar_configs(self.cfg.get("calendars", []), local_color=cur_local):
+                cid = str(c_item.get("id") or "")
+                cname = str(c_item.get("name") or cid)
+                ccol = normalize_color_hex(c_item.get("color"), DEFAULT_CALENDAR_COLORS[0])
+                opts.append({"id": cid, "label": cname, "color": ccol})
 
-        body = tk.Text(
-            win,
-            wrap="word",
-            bg=th.paper,
-            fg=th.ink,
-            font=("Segoe UI", 10),
-            bd=0,
-            padx=12,
-            pady=8,
-            highlightthickness=0,
+            def _apply_dot_color(tid: str, hex_col: str, chosen_mode: str) -> None:
+                norm_c = normalize_color_hex(hex_col, "#FF2D20")
+                eff_m = "custom" if chosen_mode == "custom" else "auto"
+
+                def _mutate(cfg_d: dict) -> None:
+                    cfg_d["dot_color_mode"] = eff_m
+                    if tid == "__lunar__":
+                        cfg_d["lunar_dot_color"] = norm_c if eff_m == "custom" else ""
+                    elif tid == LOCAL_CALENDAR_ID:
+                        cfg_d["local_calendar_color"] = norm_c
+                    else:
+                        cals = list(cfg_d.get("calendars", []))
+                        for ci in cals:
+                            if str(ci.get("id") or "") == tid:
+                                ci["color"] = norm_c
+                                break
+                        cfg_d["calendars"] = cals
+
+                self._update_config(_mutate, persist=True)
+                if tid == LOCAL_CALENDAR_ID:
+                    self._reload_local_calendar_now()
+                elif tid != "__lunar__" and self._last_cal is not None:
+                    for ev_list in (self._last_cal.events_by_date or {}).values():
+                        for ev_obj in ev_list:
+                            if str(getattr(ev_obj, "source_id", "") or "") == tid:
+                                ev_obj.source_color = norm_c
+                    for ev_obj in list(self._last_cal.events_today or []) + list(self._last_cal.upcoming_events or []):
+                        if str(getattr(ev_obj, "source_id", "") or "") == tid:
+                            ev_obj.source_color = norm_c
+                self._redraw_from_state()
+                if win.winfo_exists():
+                    self._open_day_detail_popup(target_date)
+
+            def _reset_dot_auto(_tid: str) -> None:
+                self._update_config(
+                    lambda cfg_d: (
+                        cfg_d.__setitem__("dot_color_mode", "auto"),
+                        cfg_d.__setitem__("lunar_dot_color", ""),
+                    ),
+                    persist=True,
+                )
+                self._redraw_from_state()
+                if win.winfo_exists():
+                    self._open_day_detail_popup(target_date)
+
+            now_ref = self._active_now()
+            light_th = resolve_theme("light", now=now_ref, style=th.style)
+            dark_th = resolve_theme("dark", now=now_ref, style=th.style)
+            preview_bgs = (light_th.paper, dark_th.paper, th.today_bg)
+
+            picker_win = open_dot_color_picker(
+                win,
+                palette=p,
+                initial_hex=cur_lunar,
+                mode=cur_mode,
+                target_options=opts,
+                selected_target_id=selected_tid,
+                lang=lang,
+                preview_bgs=preview_bgs,
+                on_apply=_apply_dot_color,
+                on_reset_auto=_reset_dot_auto,
+            )
+            win._dot_picker_win = picker_win  # type: ignore[attr-defined]
+
+        btn_dot_colors = make_pill_button(
+            hdr_btn_row,
+            "Dot colors" if is_en else "Màu chấm",
+            lambda: _open_dot_colors("__lunar__"),
+            bg=p.tonal_bg,
+            fg=p.tonal_fg,
+            hover_bg=p.tonal_hover,
+            parent_bg=p.card,
+            pad_x=9,
+            height=26,
+            radius=8,
+            font=("Segoe UI", 8, "bold"),
         )
-        body.pack(fill="both", expand=True)
-        body.tag_configure("time", font=("Segoe UI", 10, "bold"), foreground=th.accent)
-        body.tag_configure("title", font=("Segoe UI", 10, "bold"), foreground=th.ink)
-        body.tag_configure("meta", font=("Segoe UI", 9), foreground=th.muted)
+        btn_dot_colors.pack(side="left", padx=(0, 6))
+        win._open_dot_colors_fn = _open_dot_colors  # type: ignore[attr-defined]
+        win._dot_colors_btn = btn_dot_colors  # type: ignore[attr-defined]
+
+        make_pill_button(
+            hdr_btn_row,
+            "+ Add reminder" if is_en else "+ Thêm nhắc",
+            lambda d=target_date: self._open_event_editor(default_date=d),
+            bg=p.accent,
+            fg=p.accent_fg,
+            hover_bg=p.accent_hover,
+            parent_bg=p.card,
+            pad_x=11,
+            height=26,
+            radius=8,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        ev_cnt_txt = f"{len(events)} event(s)" if is_en else f"{len(events)} sự kiện"
+        tk.Label(
+            hdr_right,
+            text=ev_cnt_txt,
+            font=("Segoe UI", 8),
+            fg=p.muted,
+            bg=p.card,
+        ).pack(side="top", anchor="e", pady=(3, 0))
+
+        tk.Frame(card, bg=p.divider, height=1).pack(fill="x", padx=14)
+
+        # Scrollable container for Lunar Almanac card + Events so nothing clips at 125% DPI
+        scroll_wrap = tk.Frame(card, bg=p.card)
+        scroll_wrap.pack(fill="both", expand=True)
+        sc_canvas = tk.Canvas(scroll_wrap, bg=p.card, highlightthickness=0, bd=0)
+        sc_bar = ttk.Scrollbar(scroll_wrap, orient="vertical", command=sc_canvas.yview)
+        sc_canvas.configure(yscrollcommand=sc_bar.set)
+        sc_canvas.pack(side="left", fill="both", expand=True)
+        sc_inner = tk.Frame(sc_canvas, bg=p.card, padx=14, pady=10)
+        sc_win_id = sc_canvas.create_window((0, 0), window=sc_inner, anchor="nw")
+
+        def _sync_day_scroll(_e=None) -> None:
+            try:
+                if not sc_canvas.winfo_exists():
+                    return
+                sc_canvas.configure(scrollregion=sc_canvas.bbox("all"))
+                need_sb = sc_inner.winfo_reqheight() > max(1, sc_canvas.winfo_height())
+                if need_sb:
+                    if not sc_bar.winfo_manager():
+                        sc_bar.pack(side="right", fill="y")
+                else:
+                    if sc_bar.winfo_manager():
+                        sc_bar.pack_forget()
+            except Exception:
+                pass
+
+        wrap_specs: list[tuple[tk.Label, tk.Misc, Any]] = []
+
+        def _register_wrap(lbl: tk.Label, host: tk.Misc, sub_fn) -> None:
+            wrap_specs.append((lbl, host, sub_fn))
+
+            def _apply_one(_e=None) -> None:
+                try:
+                    if lbl.winfo_exists() and host.winfo_exists():
+                        hw = int(host.winfo_width())
+                        if hw <= 10:
+                            return
+                        avail = max(120, hw - int(sub_fn()) - 4)
+                        cur_wl = int(lbl.cget("wraplength") or 0)
+                        if abs(cur_wl - avail) >= 2:
+                            lbl.configure(wraplength=avail)
+                except Exception:
+                    pass
+
+            host.bind("<Configure>", _apply_one, add="+")
+
+        def _on_sc_configure(e: tk.Event) -> None:
+            cw = max(280, int(e.width))
+            sc_canvas.itemconfigure(sc_win_id, width=cw)
+            _sync_day_scroll()
+
+        sc_inner.bind("<Configure>", _sync_day_scroll)
+        sc_canvas.bind("<Configure>", _on_sc_configure)
+
+        def _on_day_mousewheel(e: tk.Event) -> None:
+            try:
+                if sc_inner.winfo_reqheight() > sc_canvas.winfo_height():
+                    sc_canvas.yview_scroll(mousewheel_units(getattr(e, "delta", 0)), "units")
+            except Exception:
+                pass
+
+        sc_canvas.bind("<Enter>", lambda _e: sc_canvas.bind_all("<MouseWheel>", _on_day_mousewheel))
+        sc_canvas.bind("<Leave>", lambda _e: sc_canvas.unbind_all("<MouseWheel>"))
+
+        if almanac.supported:
+            alm_card = tk.Frame(
+                sc_inner,
+                bg=p.field,
+                highlightbackground=p.border,
+                highlightthickness=1,
+                padx=11,
+                pady=9,
+            )
+            alm_card.pack(fill="x", pady=(0, 10))
+            win._almanac_frame = alm_card  # type: ignore[attr-defined]
+
+            is_hoang = "hoàng" in (almanac.day_zodiac_status or "").lower()
+            if is_hoang:
+                zod_fg = "#34D399" if p.is_dark else "#0F766E"
+            else:
+                zod_fg = "#FBBF24" if p.is_dark else "#9A3412"
+
+            # Row 1: Four Pillars Can Chi + Zodiac status badge
+            top_alm = tk.Frame(alm_card, bg=p.field)
+            top_alm.pack(fill="x", pady=(0, 4))
+            pillars_txt = (
+                f"Month {almanac.can_chi_month} · Day {almanac.can_chi_day} · Hour {almanac.can_chi_hour_ty}"
+                if is_en
+                else f"Tháng {almanac.can_chi_month} · Ngày {almanac.can_chi_day} · Giờ {almanac.can_chi_hour_ty}"
+            )
+            lbl_pil = tk.Label(
+                top_alm,
+                text=pillars_txt,
+                font=("Segoe UI", 9, "bold"),
+                fg=p.ink,
+                bg=p.field,
+                anchor="w",
+                justify="left",
+                wraplength=390,
+            )
+            lbl_pil.pack(anchor="w")
+            _register_wrap(lbl_pil, top_alm, lambda: 4)
+
+            zod_txt = (
+                f"Ngày {almanac.day_zodiac_status} ({almanac.day_zodiac_deity})"
+                if almanac.day_zodiac_deity
+                else f"Ngày {almanac.day_zodiac_status}"
+            )
+            tk.Label(
+                top_alm,
+                text=zod_txt,
+                font=("Segoe UI", 9, "bold"),
+                fg=zod_fg,
+                bg=p.field,
+                anchor="w",
+            ).pack(anchor="w", pady=(2, 0))
+
+            tk.Frame(alm_card, bg=p.divider, height=1).pack(fill="x", pady=5)
+
+            def _alm_row(label_txt: str, val_txt: str, val_fg: str | None = None) -> None:
+                rf = tk.Frame(alm_card, bg=p.field)
+                rf.pack(fill="x", pady=(0, 3))
+                kl = tk.Label(
+                    rf,
+                    text=label_txt,
+                    font=("Segoe UI", 8, "bold"),
+                    fg=p.muted,
+                    bg=p.field,
+                    anchor="nw",
+                    width=16,
+                )
+                kl.pack(side="left", anchor="n", padx=(0, 8))
+                vl = tk.Label(
+                    rf,
+                    text=val_txt,
+                    font=("Segoe UI", 8),
+                    fg=val_fg or p.ink,
+                    bg=p.field,
+                    anchor="w",
+                    justify="left",
+                    wraplength=260,
+                )
+                vl.pack(side="left", fill="x", expand=True)
+                _register_wrap(vl, rf, lambda k=kl: int(k.winfo_reqwidth()) + 12)
+
+            _alm_row(
+                "Element:" if is_en else "Hành / Nạp âm:",
+                f"Hành: {almanac.hanh_vi} ({almanac.nap_am_vi})",
+            )
+            sao_disp = f"{almanac.sao_name} ({almanac.sao_type})" if almanac.sao_type else almanac.sao_name
+            _alm_row(
+                "Trực / Star:" if is_en else "Trực · Sao 28 Tú:",
+                f"Trực: {almanac.truc_name} · Sao: {sao_disp}",
+            )
+            hrs_txt = " · ".join(almanac.auspicious_hours) if almanac.auspicious_hours else "—"
+            _alm_row(
+                "Good hours:" if is_en else "Giờ Hoàng Đạo:",
+                hrs_txt,
+                val_fg=p.accent,
+            )
+            _alm_row(
+                "Directions:" if is_en else "Xuất hành:",
+                f"Hỷ Thần: {almanac.huong_xuat_hanh_hy} · Tài Thần: {almanac.huong_xuat_hanh_tai}",
+            )
+            _alm_row(
+                "Clashing ages:" if is_en else "Tuổi xung:",
+                almanac.tuoi_xung_vi,
+            )
+            if almanac.solar_term_current is not None:
+                _alm_row(
+                    "Solar term:" if is_en else "Tiết khí:",
+                    almanac.solar_term_current.formatted_vi,
+                )
+            if almanac.solar_terms_in_month:
+                terms_lines = "\n".join(t.formatted_vi for t in almanac.solar_terms_in_month)
+                _alm_row(
+                    f"Terms {target_date.month}/{target_date.year}:" if is_en else f"Giao tiết T{target_date.month}/{target_date.year}:",
+                    terms_lines,
+                )
+
+        # Events section
+        ev_hdr_lbl = "Events" if is_en else "Sự kiện trong ngày"
+        tk.Label(
+            sc_inner,
+            text=ev_hdr_lbl,
+            font=("Segoe UI", 9, "bold"),
+            fg=p.accent,
+            bg=p.card,
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 4))
 
         if not events:
-            body.insert("end", "No events on this day.\n" if is_en else "Không có sự kiện nào trong ngày này.\n", "meta")
+            tk.Label(
+                sc_inner,
+                text="No events on this day." if is_en else "Không có sự kiện nào trong ngày này.",
+                font=("Segoe UI", 9),
+                fg=p.muted,
+                bg=p.card,
+                anchor="w",
+            ).pack(anchor="w", pady=(2, 4))
         else:
             for idx, ev in enumerate(events):
                 if idx > 0:
-                    body.insert("end", "\n" + "─" * 34 + "\n\n", "meta")
+                    tk.Frame(sc_inner, bg=p.divider, height=1).pack(fill="x", pady=6)
+                is_local = (ev.source_kind == "local" or ev.source_id == LOCAL_CALENDAR_ID)
+                dot_hex = normalize_color_hex(
+                    getattr(ev, "source_color", "") or (local_col if is_local else ""),
+                    local_col if is_local else DEFAULT_CALENDAR_COLORS[idx % len(DEFAULT_CALENDAR_COLORS)],
+                )
+                ev_row = tk.Frame(sc_inner, bg=p.card)
+                ev_row.pack(fill="x", pady=(1, 1))
+                dot_cv = tk.Canvas(ev_row, width=10, height=10, bg=p.card, highlightthickness=0, bd=0, cursor="hand2")
+                dot_cv.create_oval(1, 1, 9, 9, fill=dot_hex, outline="")
+                ev_tid = LOCAL_CALENDAR_ID if is_local else str(getattr(ev, "source_id", "") or "__lunar__")
+                dot_cv.bind("<Button-1>", lambda _e, tid=ev_tid: _open_dot_colors(tid))
+                dot_cv.pack(side="left", anchor="n", padx=(0, 6), pady=5)
+
+                ev_col = tk.Frame(ev_row, bg=p.card)
+                ev_col.pack(side="left", fill="x", expand=True)
                 cal_tag = f"[{ev.calendar_name}] " if ev.calendar_name else ""
-                body.insert("end", f"{format_event_time(ev, lang, with_range=True)}  {cal_tag}", "time")
-                body.insert("end", f"{ev.title}\n", "title")
+                hdr_ev_txt = f"{format_event_time(ev, lang, with_range=True)}  {cal_tag}{ev.title}"
+                ev_title_lbl = tk.Label(
+                    ev_col,
+                    text=hdr_ev_txt,
+                    font=("Segoe UI", 9, "bold"),
+                    fg=p.ink,
+                    bg=p.card,
+                    anchor="w",
+                    justify="left",
+                    wraplength=370,
+                )
+                ev_title_lbl.pack(anchor="w")
+                _register_wrap(ev_title_lbl, ev_col, lambda: 4)
+
                 links = extract_meeting_links(ev, include_maps_for_address=True, lang=lang)
                 if links:
                     for row_i in range(0, len(links), 3):
-                        btn_bar = tk.Frame(body, bg=th.paper, pady=2)
+                        btn_bar = tk.Frame(ev_col, bg=p.card, pady=3)
+                        btn_bar.pack(anchor="w")
                         for lbl, url in links[row_i:row_i + 3]:
-                            tk.Button(
+                            make_pill_button(
                                 btn_bar,
-                                text=lbl,
-                                command=lambda u=url: webbrowser.open(u),
-                                bg=th.accent,
-                                fg="#FFFFFF",
-                                activebackground=th.accent_dark,
-                                activeforeground="#FFFFFF",
-                                font=("Segoe UI", 9, "bold"),
-                                bd=0,
-                                padx=9,
-                                pady=2,
-                                cursor="hand2",
+                                lbl,
+                                lambda u=url: webbrowser.open(u),
+                                bg=p.tonal_bg,
+                                fg=p.tonal_fg,
+                                hover_bg=p.tonal_hover,
+                                parent_bg=p.card,
+                                pad_x=10,
+                                height=24,
+                                radius=7,
+                                font=("Segoe UI", 8, "bold"),
                             ).pack(side="left", padx=(0, 6))
-                        body.window_create("end", window=btn_bar)
-                        body.insert("end", "\n")
                 if ev.location:
                     loc_lbl = "Location:" if is_en else "Địa điểm:"
-                    body.insert("end", f"{loc_lbl} {ev.location}\n", "meta")
-                if ev.description:
-                    body.insert("end", f"{ev.description.strip()}\n", "meta")
+                    ll = tk.Label(
+                        ev_col,
+                        text=f"{loc_lbl} {ev.location}",
+                        font=("Segoe UI", 8),
+                        fg=p.muted,
+                        bg=p.card,
+                        anchor="w",
+                        justify="left",
+                        wraplength=370,
+                    )
+                    ll.pack(anchor="w")
+                    _register_wrap(ll, ev_col, lambda: 4)
+                clean_desc = clean_event_description(ev.description)
+                if clean_desc:
+                    dl = tk.Label(
+                        ev_col,
+                        text=clean_desc,
+                        font=("Segoe UI", 8),
+                        fg=p.muted,
+                        bg=p.card,
+                        anchor="w",
+                        justify="left",
+                        wraplength=370,
+                    )
+                    dl.pack(anchor="w", pady=(1, 0))
+                    _register_wrap(dl, ev_col, lambda: 4)
 
-        body.configure(state="disabled")
+        def _cleanup_day_popup(e: tk.Event) -> None:
+            if e.widget is not win:
+                return
+            try:
+                sc_canvas.unbind_all("<MouseWheel>")
+            except Exception:
+                pass
+            wrap_specs.clear()
+            for attr in ("_dot_picker_win", "_open_dot_colors_fn", "_dot_colors_btn", "_almanac_frame"):
+                if hasattr(win, attr):
+                    setattr(win, attr, None)
+
+        win.bind("<Destroy>", _cleanup_day_popup, add="+")
+        win.update_idletasks()
+        hwnd = self._window_hwnd(self.root)
+        pw = max(510, min(590, win.winfo_reqwidth() + 16))
+        want_h = header.winfo_reqheight() + sc_inner.winfo_reqheight() + 46
+        ph = max(460, min(680, want_h))
+        px, py = clamp_rect_to_visible_work_area(win.winfo_x(), win.winfo_y(), pw, ph, hwnd=hwnd)
+        win.geometry(f"{pw}x{ph}+{px}+{py}")
         self._reveal_popup_window(win)
 
-    def _open_weather_detail_popup(self, fc: DayForecast) -> None:
+    def _open_aqi_detail_popup(
+        self,
+        parent_win: tk.Misc | None,
+        w_ref: WeatherData | None,
+        adv: dict[str, Any],
+        acc_info: dict[str, Any],
+        day_fc: DayForecast | None,
+        lang: str,
+        *,
+        us_aqi: int | None = None,
+    ) -> tk.Toplevel:
+        """Open single-instance AQI & Pollutant Details dialog with 6-level scale and 6-pollutant table."""
+        self._close_aqi_detail_popup()
+        th = self._active_theme
+        p = self._dialog_palette(style_override=th.style, theme_override="dark" if th.is_dark else "light")
+        is_en = (lang or "vi").strip().lower().startswith("en")
+        st = "sans" if th.style in ("esl", "sans") else th.style
+        hdr_font_fam = "Palatino Linotype" if st in ("serif", "botanical") else "Segoe UI"
+
+        owner = parent_win if (parent_win is not None and parent_win.winfo_exists()) else self.root
+        win = tk.Toplevel(owner)
+        win.withdraw()
+        self._aqi_detail_win = win
+        win.title("AQI & Pollutant Details" if is_en else "Chi tiết AQI & Chất ô nhiễm")
+        win.configure(bg=p.shell, highlightbackground=p.border, highlightthickness=1)
+        win.resizable(True, True)
+        win.minsize(420, 280)
+        attach_popup_resize(win, min_w=420, min_h=280, border_bg=p.shell)
+        _set_window_icon(win, _active_icon_path(self.cfg))
+        win.bind("<Escape>", lambda _e: self._close_aqi_detail_popup())
+        win.protocol("WM_DELETE_WINDOW", self._close_aqi_detail_popup)
+
+        def _tier_palette(aqi_val: float | None) -> tuple[str, str, str]:
+            if aqi_val is None:
+                return (p.field, p.border, p.muted)
+            v = float(aqi_val)
+            if v >= 301.0:
+                return ("#7E0023", "#A42646", "#FFFFFF")
+            if v >= 201.0:
+                return ("#8F3F97", "#B166BA", "#FFFFFF")
+            if v >= 151.0:
+                return ("#D9382C", "#E5534B", "#FFFFFF")
+            if v >= 101.0:
+                return ("#E87A14", "#F2994A", "#FFFFFF")
+            if v >= 51.0:
+                return ("#EAB308", "#D4A004", "#1F1B08")
+            return ("#2E9E53", "#3EB866", "#FFFFFF")
+
+        shell = tk.Frame(win, bg=p.shell, padx=10, pady=10)
+        shell.pack(fill="both", expand=True)
+        card = tk.Frame(shell, bg=p.card, highlightbackground=p.border, highlightthickness=1)
+        card.pack(fill="both", expand=True)
+        outer = tk.Frame(card, bg=p.card, padx=14, pady=12)
+        outer.pack(fill="both", expand=True)
+
+        # Header row
+        hdr = tk.Frame(outer, bg=p.card)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text="AQI & Pollutant Details" if is_en else "Chi tiết AQI & Chất ô nhiễm",
+            font=(hdr_font_fam, 11, "bold"),
+            fg=p.accent,
+            bg=p.card,
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        if day_fc is not None:
+            wd_s = day_abbr_for_lang(day_fc.date_obj, day_fc.weekday, lang)
+            tk.Label(
+                hdr,
+                text=f"{wd_s} {day_fc.date_obj.strftime('%d/%m')}",
+                font=("Segoe UI", 9),
+                fg=p.muted,
+                bg=p.card,
+            ).pack(side="right")
+
+        tk.Frame(outer, bg=p.divider, height=1).pack(fill="x", pady=(0, 8))
+
+        # Hero AQI + tier badge + factual source attribution
+        t_bg, t_bd, t_fg = _tier_palette(us_aqi)
+        hero = tk.Frame(outer, bg=p.card)
+        hero.pack(fill="x", pady=(0, 8))
+        aqi_disp = f"{int(round(us_aqi))}" if us_aqi is not None else "--"
+        tk.Label(
+            hero,
+            text=f"{aqi_disp} AQI",
+            font=(hdr_font_fam, 18, "bold"),
+            fg=p.ink,
+            bg=p.card,
+        ).pack(side="left")
+        tier_txt = us_aqi_level_label(us_aqi, lang) if us_aqi is not None else ("No data" if is_en else "Thiếu dữ liệu")
+        badge = tk.Label(
+            hero,
+            text=f"  {tier_txt}  ",
+            font=("Segoe UI", 9, "bold"),
+            bg=t_bg,
+            fg=t_fg,
+            highlightbackground=t_bd,
+            highlightthickness=1,
+            pady=2,
+        )
+        badge.pack(side="left", padx=(10, 0))
+
+        cap_line = str((acc_info or {}).get("caption_line") or "")
+        if cap_line:
+            tk.Label(
+                outer,
+                text=cap_line,
+                font=("Segoe UI", 8),
+                fg=p.muted,
+                bg=p.card,
+                anchor="w",
+                justify="left",
+                wraplength=420,
+            ).pack(fill="x", pady=(0, 8))
+
+        # 6-level US AQI color scale
+        tk.Label(
+            outer,
+            text="US AQI Scale (EPA)" if is_en else "Thang đo US AQI (EPA)",
+            font=("Segoe UI", 8, "bold"),
+            fg=p.muted,
+            bg=p.card,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        scale_row = tk.Frame(outer, bg=p.card)
+        scale_row.pack(fill="x", pady=(0, 10))
+        levels = (
+            (0, 50, "#2E9E53", "#FFFFFF", "Good" if is_en else "Tốt"),
+            (51, 100, "#EAB308", "#1F1B08", "Mod." if is_en else "TB"),
+            (101, 150, "#E87A14", "#FFFFFF", "Sens." if is_en else "Kém"),
+            (151, 200, "#D9382C", "#FFFFFF", "Unhel." if is_en else "Có hại"),
+            (201, 300, "#8F3F97", "#FFFFFF", "V.Unh." if is_en else "Rất hại"),
+            (301, 999, "#7E0023", "#FFFFFF", "Haz." if is_en else "Nguy hại"),
+        )
+        for ci, (lo_v, hi_v, col_bg, col_fg, lbl_s) in enumerate(levels):
+            scale_row.columnconfigure(ci, weight=1, uniform="aqiscale")
+            is_active = us_aqi is not None and lo_v <= float(us_aqi) <= hi_v
+            rng_txt = "301+" if hi_v >= 999 else f"{lo_v}–{hi_v}"
+            bd_col = p.ink if is_active else p.card
+            cell = tk.Frame(
+                scale_row,
+                bg=col_bg,
+                highlightbackground=bd_col,
+                highlightthickness=2 if is_active else 1,
+                padx=3,
+                pady=4,
+            )
+            cell.grid(row=0, column=ci, sticky="ew", padx=1)
+            tk.Label(
+                cell,
+                text=rng_txt,
+                font=("Segoe UI", 7, "bold"),
+                bg=col_bg,
+                fg=col_fg,
+            ).pack()
+            tk.Label(
+                cell,
+                text=("▸ " + lbl_s) if is_active else lbl_s,
+                font=("Segoe UI", 7, "bold" if is_active else "normal"),
+                bg=col_bg,
+                fg=col_fg,
+            ).pack()
+
+        # Separation notice when WAQI station AQI and CAMS pollutants are mixed
+        sources_mixed = bool(adv.get("sources_mixed", False))
+        if sources_mixed:
+            sep_bg = "#382C18" if p.is_dark else "#FFF6E5"
+            sep_bd = "#E6A23C" if p.is_dark else "#D98A26"
+            sep_fg = "#FFE6B3" if p.is_dark else "#8C520B"
+            sep_box = tk.Frame(outer, bg=sep_bg, highlightbackground=sep_bd, highlightthickness=1, padx=8, pady=6)
+            sep_box.pack(fill="x", pady=(0, 8))
+            sep_txt = (
+                "Note: Headline AQI is from the WAQI station. Pollutant rows below come from the Open-Meteo CAMS model and are NOT attributed as culprits of the WAQI station AQI."
+                if is_en
+                else "Lưu ý: Chỉ số AQI phía trên lấy từ trạm đo WAQI. Bảng các chất ô nhiễm bên dưới là dữ liệu mô hình Open-Meteo CAMS, KHÔNG dùng để quy kết tác nhân của trạm WAQI."
+            )
+            tk.Label(
+                sep_box,
+                text=sep_txt,
+                font=("Segoe UI", 8, "bold"),
+                fg=sep_fg,
+                bg=sep_bg,
+                anchor="w",
+                justify="left",
+                wraplength=404,
+            ).pack(fill="x")
+
+        # Full 6-pollutant table
+        tbl_hdr = tk.Label(
+            outer,
+            text=(
+                ("Pollutant breakdown (CAMS model)" if sources_mixed else "All 6 pollutants & Top 3 contributors")
+                if is_en
+                else ("Bảng 6 chất ô nhiễm (mô hình CAMS)" if sources_mixed else "Bảng 6 chất ô nhiễm & Top 3 tác nhân")
+            ),
+            font=("Segoe UI", 9, "bold"),
+            fg=p.ink,
+            bg=p.card,
+            anchor="w",
+        )
+        tbl_hdr.pack(fill="x", pady=(0, 4))
+
+        tbl = tk.Frame(outer, bg=p.field, highlightbackground=p.border, highlightthickness=1)
+        tbl.pack(fill="x", pady=(0, 10))
+        tbl.columnconfigure(0, weight=0, minsize=62)
+        tbl.columnconfigure(1, weight=1, minsize=150)
+        tbl.columnconfigure(2, weight=0, minsize=98)
+        tbl.columnconfigure(3, weight=0, minsize=72)
+
+        headers = (
+            ("Rank" if is_en else "Hạng"),
+            ("Pollutant" if is_en else "Chất ô nhiễm"),
+            ("Conc." if is_en else "Nồng độ"),
+            ("Sub-AQI"),
+        )
+        for ci, htxt in enumerate(headers):
+            anc = "e" if ci >= 2 else ("center" if ci == 0 else "w")
+            tk.Label(
+                tbl,
+                text=htxt,
+                font=("Segoe UI", 8, "bold"),
+                fg=p.muted,
+                bg=p.field,
+                anchor=anc,
+                padx=8,
+                pady=5,
+            ).grid(row=0, column=ci, sticky="ew")
+
+        tk.Frame(tbl, bg=p.divider, height=1).grid(row=1, column=0, columnspan=4, sticky="ew")
+
+        all_p = list(adv.get("all_pollutants") or [])
+        for r_idx, row_item in enumerate(all_p, start=2):
+            row_bg = p.card if (r_idx % 2 == 0) else p.field
+            is_top3 = bool(row_item.get("is_top3", False)) and not sources_mixed
+            rank_v = row_item.get("rank")
+            src_tag = str(row_item.get("source") or "").upper()
+            if is_top3 and rank_v is not None:
+                badge_txt = f"Top {rank_v}"
+                b_bg = p.accent if rank_v == 1 else p.tonal_bg
+                b_fg = p.accent_fg if rank_v == 1 else p.tonal_fg
+                tag_cell = tk.Frame(tbl, bg=row_bg, padx=6, pady=4)
+                tag_cell.grid(row=r_idx, column=0, sticky="nsew")
+                tk.Label(tag_cell, text=badge_txt, font=("Segoe UI", 7, "bold"), bg=b_bg, fg=b_fg, padx=6, pady=1).pack()
+            elif sources_mixed and src_tag:
+                tag_cell = tk.Frame(tbl, bg=row_bg, padx=6, pady=4)
+                tag_cell.grid(row=r_idx, column=0, sticky="nsew")
+                tk.Label(tag_cell, text=src_tag, font=("Segoe UI", 7, "bold"), bg=p.tonal_bg, fg=p.tonal_fg, padx=5, pady=1).pack()
+            else:
+                tk.Label(tbl, text="—", font=("Segoe UI", 8), fg=p.subtle, bg=row_bg, anchor="center", padx=6, pady=5).grid(
+                    row=r_idx, column=0, sticky="nsew"
+                )
+
+            p_name = str(row_item.get("full_name") or row_item.get("short_name") or "")
+            if sources_mixed and src_tag:
+                p_name = f"{p_name} ({src_tag})"
+            tk.Label(
+                tbl,
+                text=p_name,
+                font=("Segoe UI", 8, "bold" if is_top3 else "normal"),
+                fg=p.ink,
+                bg=row_bg,
+                anchor="w",
+                padx=8,
+                pady=5,
+            ).grid(row=r_idx, column=1, sticky="nsew")
+
+            conc_s = str(row_item.get("conc_str") or "--")
+            tk.Label(
+                tbl,
+                text=conc_s,
+                font=("Consolas", 8, "bold" if is_top3 else "normal"),
+                fg=p.ink if conc_s != "--" else p.subtle,
+                bg=row_bg,
+                anchor="e",
+                padx=8,
+                pady=5,
+            ).grid(row=r_idx, column=2, sticky="nsew")
+
+            sub_v = row_item.get("sub_aqi")
+            sub_s = str(int(sub_v)) if sub_v is not None else "--"
+            tk.Label(
+                tbl,
+                text=sub_s,
+                font=("Consolas", 8, "bold" if is_top3 else "normal"),
+                fg=p.accent if (is_top3 and sub_s != "--") else (p.ink if sub_s != "--" else p.subtle),
+                bg=row_bg,
+                anchor="e",
+                padx=8,
+                pady=5,
+            ).grid(row=r_idx, column=3, sticky="nsew")
+
+        # Tailored health advice
+        if us_aqi is None:
+            advice_txt = (
+                "Air quality data is unavailable for this day/hour (Open-Meteo CAMS forecast covers up to 4–5 days ahead)."
+                if is_en
+                else "Chưa có dữ liệu chất lượng không khí cho thời điểm này (Open-Meteo CAMS dự báo tối đa 4–5 ngày tới)."
+            )
+        elif us_aqi >= 301:
+            advice_txt = (
+                "Hazardous: Avoid all outdoor activity, keep windows closed, and run an air purifier indoors."
+                if is_en
+                else "Nguy hại: Tránh hoàn toàn hoạt động ngoài trời, đóng kín cửa sổ và bật máy lọc không khí."
+            )
+        elif us_aqi >= 201:
+            advice_txt = (
+                "Very unhealthy: Everyone should minimize outdoor exposure; wear an N95/KF94 mask if going out."
+                if is_en
+                else "Rất có hại: Mọi người nên hạn chế tối đa ra ngoài; đeo khẩu trang lọc bụi mịn N95/KF94 nếu cần di chuyển."
+            )
+        elif us_aqi >= 151:
+            advice_txt = (
+                "Unhealthy: Reduce prolonged or heavy outdoor exertion; sensitive groups should stay indoors and wear masks outdoors."
+                if is_en
+                else "Có hại: Giảm vận động mạnh ngoài trời; nhóm nhạy cảm nên ở trong nhà và đeo khẩu trang khi ra ngoài."
+            )
+        elif us_aqi >= 101:
+            advice_txt = (
+                "Unhealthy for sensitive groups: Children, older adults, and people with asthma should limit prolonged outdoor activity."
+                if is_en
+                else "Kém (nhóm nhạy cảm): Trẻ nhỏ, người cao tuổi và người bị hen suyễn nên hạn chế ở ngoài trời lâu."
+            )
+        elif us_aqi >= 51:
+            advice_txt = (
+                "Moderate: Air quality is acceptable; unusually sensitive individuals may limit strenuous outdoor exertion."
+                if is_en
+                else "Trung bình: Chất lượng không khí chấp nhận được; người quá nhạy cảm nên hạn chế gắng sức ngoài trời."
+            )
+        else:
+            advice_txt = (
+                "Good: Air quality is clean and safe for all outdoor activities."
+                if is_en
+                else "Tốt: Không khí sạch, an toàn cho mọi hoạt động ngoài trời."
+            )
+
+        adv_box = tk.Frame(outer, bg=p.field, highlightbackground=p.border, highlightthickness=1, padx=10, pady=7)
+        adv_box.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            adv_box,
+            text=advice_txt,
+            font=("Segoe UI", 8),
+            fg=p.ink,
+            bg=p.field,
+            anchor="w",
+            justify="left",
+            wraplength=400,
+        ).pack(fill="x")
+
+        # Footer Close button
+        foot = tk.Frame(outer, bg=p.card)
+        foot.pack(fill="x")
+        make_pill_button(
+            foot,
+            "Close" if is_en else "Đóng",
+            self._close_aqi_detail_popup,
+            bg=p.tonal_bg,
+            fg=p.tonal_fg,
+            hover_bg=p.tonal_hover,
+            parent_bg=p.card,
+            pad_x=16,
+            height=26,
+            radius=8,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="right")
+
+        win._aqi_state = {  # type: ignore[attr-defined]
+            "us_aqi": us_aqi,
+            "sources_mixed": sources_mixed,
+            "all_pollutants": all_p,
+            "advice": advice_txt,
+            "caption_line": cap_line,
+        }
+
+        win.update_idletasks()
+        hwnd = self._window_hwnd(self.root)
+        pw = max(448, win.winfo_reqwidth() + 2)
+        ph = max(280, win.winfo_reqheight() + 2)
+        try:
+            px_base = owner.winfo_rootx() + 14
+            py_base = owner.winfo_rooty() + 28
+        except Exception:
+            px_base, py_base = self.root.winfo_x() + 20, self.root.winfo_y() + 20
+        px, py = clamp_rect_to_visible_work_area(px_base, py_base, pw, ph, hwnd=hwnd)
+        win.geometry(f"{pw}x{ph}+{px}+{py}")
+        self._reveal_popup_window(win)
+        return win
+
+    def _open_weather_detail_popup(self, fc: DayForecast, initial_metric: str | None = None) -> None:
         self._close_detail_popup()
         th = self._active_theme
         p = self._dialog_palette(style_override=th.style, theme_override="dark" if th.is_dark else "light")
@@ -1203,7 +3052,7 @@ class ESLDeskWidget:
         style_radii = {
             "pixel": (12, 10, 12),
             "xiaomi": (10, 9, 10),
-            "macos": (8, 7, 9),
+            "aqua": (8, 7, 9),
             "botanical": (7, 6, 7),
             "serif": (5, 4, 5),
             "sans": (3, 2, 3),
@@ -1217,11 +3066,13 @@ class ESLDeskWidget:
         self._detail_key = ("weather", fc.date_obj)
         win.title(f"{w_title_pfx} {city} — {wd_disp} {fc.date_obj.strftime('%d/%m/%Y')}")
         win.configure(bg=p.shell, highlightbackground=p.border, highlightthickness=1)
-        win.resizable(False, False)
+        win.resizable(True, True)
+        win.minsize(460, 560)
+        attach_popup_resize(win, min_w=460, min_h=560, border_bg=p.shell)
         _set_window_icon(win, _active_icon_path(self.cfg))
         win.bind("<Escape>", lambda _e: self._close_detail_popup())
         win._is_dragging = False  # type: ignore[attr-defined]
-        win._popup_style_key = (th.style, th.is_dark)  # type: ignore[attr-defined]
+        win._popup_style_key = (th.style, th.is_dark, lang)  # type: ignore[attr-defined]
 
         def _now_hour_for(day_fc: DayForecast) -> float | None:
             now_dt = self._active_now()
@@ -1247,13 +3098,32 @@ class ESLDeskWidget:
         prev_prefs = getattr(self, "_weather_popup_prefs", None) or {}
         saved_subs = dict(default_subs)
         saved_subs.update(dict(prev_prefs.get("sub_by_metric") or {}))
+        init_m = str(prev_prefs.get("metric") or "temp")
+        if initial_metric is not None:
+            im_norm = str(initial_metric).strip().lower()
+            if im_norm in ("aqi", "us_aqi"):
+                init_m = "aqi"
+                saved_subs["aqi"] = "us_aqi"
+            elif im_norm == "pm25":
+                init_m = "aqi"
+                saved_subs["aqi"] = "pm25"
+            elif im_norm == "uv":
+                init_m = "uv"
+                saved_subs["uv"] = "uv"
+            elif im_norm in valid_metrics:
+                init_m = im_norm
         state: dict[str, Any] = {
             "fc": fc,
-            "metric": str(prev_prefs.get("metric") or "temp"),
+            "metric": init_m,
             "sub_by_metric": saved_subs,
             "hour_f": _default_hour_for(fc),
             "metrics_obj": None,
             "hero_icon_key": None,
+            "chart_w": 480,
+            "chart_h": 236,
+            "resize_after_id": None,
+            "tick_after_id": None,
+            "user_resized": False,
         }
         if state["metric"] not in valid_metrics:
             state["metric"] = "temp"
@@ -1263,6 +3133,10 @@ class ESLDeskWidget:
                 "metric": state["metric"],
                 "sub_by_metric": dict(state["sub_by_metric"]),
             }
+
+        win._weather_state = state  # type: ignore[attr-defined]
+        if initial_metric is not None:
+            _save_popup_prefs()
 
         shell_pad = tk.Frame(win, bg=p.shell)
         shell_pad.pack(fill="both", expand=True, padx=10, pady=10)
@@ -1295,10 +3169,9 @@ class ESLDeskWidget:
         def _toggle_unit_inplace() -> None:
             cur_u = "F" if str(self.cfg.get("temp_unit", "C")).strip().upper() == "F" else "C"
             new_u = "C" if cur_u == "F" else "F"
-            self.cfg["temp_unit"] = new_u
+            self._update_config(lambda c: c.__setitem__("temp_unit", new_u), persist=True)
             if hasattr(self, "var_temp_unit"):
                 self.var_temp_unit.set(new_u)
-            save_config(self.cfg)
             self._redraw_from_state()
             _rebuild_chart_and_controls()
 
@@ -1370,7 +3243,11 @@ class ESLDeskWidget:
                 except Exception:
                     pass
 
-        win.bind("<Destroy>", lambda e: _close_metric_menu() if e.widget is win else None, add="+")
+        win.bind(
+            "<Destroy>",
+            lambda e: (_close_metric_menu(), self._close_aqi_detail_popup()) if e.widget is win else None,
+            add="+",
+        )
 
         def _refresh_metric_btn_images() -> None:
             mk = state["metric"]
@@ -1503,6 +3380,7 @@ class ESLDeskWidget:
 
             def _check_focus(_ev=None) -> None:
                 def _do_close() -> None:
+                    pop._focus_after_id = None  # type: ignore[attr-defined]
                     try:
                         if not pop.winfo_exists():
                             return
@@ -1513,8 +3391,28 @@ class ESLDeskWidget:
                         pass
                     _close_metric_menu(from_focus_out=True)
 
-                pop.after(60, _do_close)
+                old_fa = getattr(pop, "_focus_after_id", None)
+                if old_fa:
+                    try:
+                        pop.after_cancel(old_fa)
+                    except Exception:
+                        pass
+                pop._focus_after_id = pop.after(60, _do_close)  # type: ignore[attr-defined]
 
+            def _cleanup_menu_pop(ev: tk.Event) -> None:
+                if ev.widget is not pop:
+                    return
+                fa = getattr(pop, "_focus_after_id", None)
+                if fa:
+                    pop._focus_after_id = None  # type: ignore[attr-defined]
+                    try:
+                        pop.after_cancel(fa)
+                    except Exception:
+                        pass
+                if hasattr(pop, "_icon_refs"):
+                    pop._icon_refs = None  # type: ignore[attr-defined]
+
+            pop.bind("<Destroy>", _cleanup_menu_pop, add="+")
             pop.bind("<FocusOut>", _check_focus)
             pop.deiconify()
             pop.lift()
@@ -1531,16 +3429,63 @@ class ESLDeskWidget:
         btn_metric_menu.bind("<Button-1>", _open_metric_menu)
         _refresh_metric_btn_images()
 
-        # 2. Compact 7-day strip (click any day to view its 24h chart in-place)
+        # 2. Compact 2-week switcher (when next_weekly exists) + 7-day strip
         day_pills: list[tuple[date, tk.Label]] = []
-        weekly = list(self._last_weather.weekly[:7]) if (self._last_weather and self._last_weather.weekly) else []
-        if weekly:
+        this_week = list(self._last_weather.weekly[:7]) if (self._last_weather and self._last_weather.weekly) else []
+        next_week = (
+            list(getattr(self._last_weather, "next_weekly", []) or [])[:7]
+            if self._last_weather is not None
+            else []
+        )
+        week_lists: list[list[DayForecast]] = [this_week] + ([next_week] if next_week else [])
+        init_week_idx = 0
+        if next_week and any(d.date_obj == fc.date_obj for d in next_week) and not any(d.date_obj == fc.date_obj for d in this_week):
+            init_week_idx = 1
+        state["week_idx"] = init_week_idx
+        state["day_dates"] = [d.date_obj for d in week_lists[init_week_idx]] if week_lists[init_week_idx] else []
+        week_switch_pills: list[tuple[int, tk.Label]] = []
+        day_bar: tk.Frame | None = None
+
+        if next_week:
+            wk_bar = tk.Frame(outer, bg=p.card)
+            wk_bar.pack(fill="x", pady=(0, 5))
+            wk_labels = (
+                ("This week", "Next week") if is_en else ("Tuần này", "Tuần sau")
+            )
+            for wi, w_txt in enumerate(wk_labels):
+                is_sel_w = wi == state["week_idx"]
+                w_lbl = make_pill_button(
+                    wk_bar,
+                    w_txt,
+                    lambda idx_w=wi: _switch_week(idx_w),
+                    bg=p.accent if is_sel_w else p.field,
+                    fg=p.accent_fg if is_sel_w else p.ink,
+                    hover_bg=p.accent_hover if is_sel_w else p.field_hover,
+                    parent_bg=p.card,
+                    pad_x=10,
+                    height=22,
+                    radius=day_r,
+                    font=("Segoe UI", 8, "bold"),
+                )
+                w_lbl.pack(side="left", padx=(0, 5))
+                week_switch_pills.append((wi, w_lbl))
+
+        if this_week or next_week:
             day_bar = tk.Frame(outer, bg=p.card)
             day_bar.pack(fill="x", pady=(0, 8))
-            for d_item in weekly:
+
+        def _populate_day_strip() -> None:
+            if day_bar is None:
+                return
+            for ch in list(day_bar.winfo_children()):
+                ch.destroy()
+            day_pills.clear()
+            cur_list = week_lists[state["week_idx"]] if state["week_idx"] < len(week_lists) else this_week
+            state["day_dates"] = [d.date_obj for d in cur_list]
+            for d_item in cur_list:
                 d_wd = day_abbr_for_lang(d_item.date_obj, d_item.weekday, lang)
                 d_txt = f"{d_wd} {d_item.date_obj.day}"
-                is_sel_d = d_item.date_obj == fc.date_obj
+                is_sel_d = d_item.date_obj == state["fc"].date_obj
                 p_lbl = make_pill_button(
                     day_bar,
                     d_txt,
@@ -1556,6 +3501,8 @@ class ESLDeskWidget:
                 )
                 p_lbl.pack(side="left", padx=(0, 4))
                 day_pills.append((d_item.date_obj, p_lbl))
+
+        _populate_day_strip()
 
         tk.Frame(outer, bg=p.divider, height=1).pack(fill="x", pady=(0, 8))
 
@@ -1618,10 +3565,23 @@ class ESLDeskWidget:
         )
         lbl_hero_sub.pack(anchor="w", fill="x", pady=(1, 0))
 
-        # 5. Interactive Style-Harmonized Canvas Chart (430x216 logical px)
-        chart_w, chart_h = 430, 216
+        lbl_sun_row = tk.Label(
+            hero_row,
+            text="",
+            font=("Segoe UI", 8),
+            fg=p.muted,
+            bg=p.card,
+            anchor="w",
+            justify="left",
+        )
+        lbl_sun_row.pack(anchor="w", fill="x", pady=(1, 0))
+
+        # 5. Interactive Style-Harmonized Canvas Chart (resizable container, starts 480x236 logical px)
+        chart_w, chart_h = int(state["chart_w"]), int(state["chart_h"])
+        chart_wrap = tk.Frame(outer, bg=p.card)
+        chart_wrap.pack(fill="both", expand=True, pady=(6, 8))
         chart_canvas = tk.Canvas(
-            outer,
+            chart_wrap,
             width=chart_w,
             height=chart_h,
             bg=p.card,
@@ -1629,7 +3589,9 @@ class ESLDeskWidget:
             bd=0,
             cursor="sb_h_double_arrow",
         )
-        chart_canvas.pack(pady=(6, 8))
+        chart_canvas.pack(fill="both", expand=True)
+        win._chart_wrap = chart_wrap  # type: ignore[attr-defined]
+        win._chart_canvas = chart_canvas  # type: ignore[attr-defined]
 
         # 6. Bottom Segmented Pill Toggle harmonized per style & light/dark mode
         seg_track_bg = p.field
@@ -1676,19 +3638,31 @@ class ESLDeskWidget:
             bg=p.field,
             highlightbackground=p.border,
             highlightthickness=1,
+            cursor="hand2",
         )
         aqi_alert_box.pack(fill="x")
+        aqi_hdr_row = tk.Frame(aqi_alert_box, bg=p.field, cursor="hand2")
+        aqi_hdr_row.pack(fill="x", padx=8, pady=(4, 1))
+        btn_aqi_info = tk.Label(
+            aqi_hdr_row,
+            bg=p.field,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        btn_aqi_info.pack(side="left", padx=(0, 6))
         lbl_aqi_warn = tk.Label(
-            aqi_alert_box,
+            aqi_hdr_row,
             text="",
             font=("Segoe UI", 8, "bold"),
             fg=p.ink,
             bg=p.field,
             anchor="w",
             justify="left",
-            wraplength=412,
+            wraplength=386,
+            cursor="hand2",
         )
-        lbl_aqi_warn.pack(fill="x", padx=8, pady=(4, 1))
+        lbl_aqi_warn.pack(side="left", fill="x", expand=True)
         lbl_aqi_culprit = tk.Label(
             aqi_alert_box,
             text="",
@@ -1698,8 +3672,50 @@ class ESLDeskWidget:
             anchor="w",
             justify="left",
             wraplength=412,
+            cursor="hand2",
         )
         lbl_aqi_culprit.pack(fill="x", padx=8, pady=(0, 4))
+
+        def _refresh_aqi_info_icon(fg_hex: str, bg_hex: str) -> None:
+            im_i = ImageTk.PhotoImage(
+                render_info_icon_rgba(16, fg_color=fg_hex, bg_color="", hover=False),
+                master=win,
+            )
+            im_h = ImageTk.PhotoImage(
+                render_info_icon_rgba(16, fg_color=fg_hex, bg_color="", hover=True),
+                master=win,
+            )
+            btn_aqi_info._icon_refs = (im_i, im_h)  # type: ignore[attr-defined]
+            btn_aqi_info.configure(image=im_i, bg=bg_hex)
+
+        def _open_current_aqi_details(_e=None) -> None:
+            ctx = state.get("last_aqi_ctx")
+            if ctx is None:
+                return
+            w_ctx, adv_ctx, acc_ctx, df_ctx, aqi_ctx = ctx
+            self._open_aqi_detail_popup(
+                win,
+                w_ctx,
+                adv_ctx,
+                acc_ctx,
+                df_ctx,
+                lang,
+                us_aqi=aqi_ctx,
+            )
+
+        btn_aqi_info.bind(
+            "<Enter>",
+            lambda _e: btn_aqi_info.configure(image=btn_aqi_info._icon_refs[1]) if hasattr(btn_aqi_info, "_icon_refs") else None,
+        )
+        btn_aqi_info.bind(
+            "<Leave>",
+            lambda _e: btn_aqi_info.configure(image=btn_aqi_info._icon_refs[0]) if hasattr(btn_aqi_info, "_icon_refs") else None,
+        )
+        for _aq_w in (aqi_alert_box, aqi_hdr_row, btn_aqi_info, lbl_aqi_warn, lbl_aqi_culprit):
+            _aq_w.bind("<Button-1>", _open_current_aqi_details)
+        _refresh_aqi_info_icon(p.accent, p.field)
+        win._aqi_info_btn = btn_aqi_info  # type: ignore[attr-defined]
+        win._open_aqi_details_fn = _open_current_aqi_details  # type: ignore[attr-defined]
 
         lbl_caption = tk.Label(
             outer,
@@ -1737,7 +3753,7 @@ class ESLDeskWidget:
             m_cur = state["metric"]
             sub_cur = state["sub_by_metric"][m_cur]
             u_cur = "F" if str(self.cfg.get("temp_unit", "C")).strip().upper() == "F" else "C"
-            sp = sample_point_at_hour(metrics, hour_f)
+            sp = sample_point_at_hour(metrics, hour_f, lang=lang)
 
             sx, sy = sp["x"], sp["y"]
             ix, iy = round(sx), round(sy)
@@ -1747,7 +3763,7 @@ class ESLDeskWidget:
             tag_txt = ("Hiện tại" if not is_en else "Now") if sp["is_now"] else sp["time_str"]
             chip_w = state.get("chip_w_now", 60) if sp["is_now"] else state.get("chip_w_time", 46)
             cx_chip = round(max(metrics.plot_x1 + chip_w * 0.5, min(metrics.plot_x2 - chip_w * 0.5, sx)))
-            cy_chip = 12
+            cy_chip = int(round(max(12.0, (metrics.plot_y1 - 2.0) * 0.46)))
             chart_canvas.coords("scrub_chip", cx_chip, cy_chip)
             c_img = state.get("chip_now_tk") if sp["is_now"] else state.get("chip_time_tk")
             if c_img is not None:
@@ -1773,12 +3789,47 @@ class ESLDeskWidget:
             # Update Hero Value, Subline & Live/Time Status
             w_ref = self._last_weather
             desc_show = (
-                weather_desc_for_lang(w_ref.current_code, w_ref.current_desc, lang)
+                weather_desc_for_lang(
+                    w_ref.current_code,
+                    w_ref.current_desc,
+                    lang,
+                    is_day=bool(getattr(w_ref, "current_is_day", True)),
+                )
                 if (sp["is_now"] and w_ref)
-                else weather_desc_for_lang(sp["weather_code"], sp["desc"], lang)
+                else weather_desc_for_lang(
+                    sp["weather_code"],
+                    sp["desc"],
+                    lang,
+                    is_day=bool(sp.get("is_day", True)),
+                )
             )
             lbl_time_status.configure(text=desc_show, fg=p.accent)
             btn_reset_now.pack_forget()
+
+            def _build_aqi_acc_info(day_offset_val: int) -> dict[str, Any]:
+                if w_ref is None:
+                    return aqi_accuracy_info("cams_global", None, day_offset=day_offset_val, lang=lang)
+                return aqi_accuracy_info(
+                    w_ref.aqi_domain,
+                    w_ref.aqi_grid_distance_km,
+                    day_offset=day_offset_val,
+                    lang=lang,
+                    source=str(getattr(w_ref, "aqi_source", "cams") or "cams"),
+                    station_name=str(getattr(w_ref, "aqi_station_name", "") or ""),
+                    station_time=str(getattr(w_ref, "aqi_station_time", "") or ""),
+                    station_distance_km=getattr(w_ref, "aqi_station_distance_km", None),
+                    attributions=list(getattr(w_ref, "aqi_attributions", []) or []),
+                    stale=bool(getattr(w_ref, "aqi_stale", False)),
+                )
+
+            w_lat = getattr(w_ref, "location_lat", None) if w_ref else None
+            w_lon = getattr(w_ref, "location_lon", None) if w_ref else None
+            if w_lat is None or w_lon is None:
+                _wc = self.cfg.get("weather") or {}
+                w_lat = _wc.get("latitude")
+                w_lon = _wc.get("longitude")
+            w_tz = (getattr(w_ref, "timezone", "") if w_ref else "") or str(self.cfg.get("timezone", "Asia/Ho_Chi_Minh"))
+            lbl_sun_row.configure(text=format_sunrise_sunset(day_fc, lat=w_lat, lon=w_lon, tz_name=w_tz, lang=lang))
 
             if m_cur == "temp":
                 show_v = sp["feels_display"] if sub_cur == "feels" else sp["temp_display"]
@@ -1796,12 +3847,7 @@ class ESLDeskWidget:
                 lbl_hero_sub.configure(text=f"{hl_str} · {alt_lbl} · {hum_lbl} · UV {day_fc.uv_max}")
             elif m_cur == "aqi":
                 day_offset = (day_fc.date_obj - self._active_now().date()).days
-                acc_info = aqi_accuracy_info(
-                    w_ref.aqi_domain if w_ref else "cams_global",
-                    w_ref.aqi_grid_distance_km if w_ref else None,
-                    day_offset=day_offset,
-                    lang=lang,
-                )
+                acc_info = _build_aqi_acc_info(day_offset)
                 has_aqi_pt = bool(sp.get("has_aqi")) or bool(sp["is_now"] and w_ref and w_ref.current_us_aqi is not None)
                 if not has_aqi_pt:
                     lbl_hero_val.configure(text="--")
@@ -1818,8 +3864,10 @@ class ESLDeskWidget:
                     )
                     ab_bg, ab_bd, ab_fg = _aqi_banner_colors("nodata")
                     aqi_alert_box.configure(bg=ab_bg, highlightbackground=ab_bd)
+                    aqi_hdr_row.configure(bg=ab_bg)
+                    _refresh_aqi_info_icon(ab_fg, ab_bg)
                     lbl_aqi_warn.configure(
-                        text=("ℹ No AQI health alert for this day" if is_en else "ℹ Chưa có cảnh báo AQI cho ngày này"),
+                        text=("No AQI health alert for this day" if is_en else "Chưa có cảnh báo AQI cho ngày này"),
                         bg=ab_bg,
                         fg=ab_fg,
                     )
@@ -1832,6 +3880,8 @@ class ESLDeskWidget:
                         bg=ab_bg,
                         fg=p.muted,
                     )
+                    nodata_adv = aqi_health_advisory(None, None, lang=lang)
+                    state["last_aqi_ctx"] = (w_ref, nodata_adv, acc_info, day_fc, None)
                 else:
                     def _aq_pick(cur_attr: str, sp_key: str) -> Any:
                         if sp["is_now"] and w_ref is not None:
@@ -1840,31 +3890,62 @@ class ESLDeskWidget:
                                 return cv
                         return sp.get(sp_key)
 
-                    aqi_v = int(_aq_pick("current_us_aqi", "us_aqi") or 0)
-                    pm25_v = float(_aq_pick("current_pm2_5", "pm2_5") or 0.0)
-                    pm10_v = float(_aq_pick("current_pm10", "pm10") or 0.0)
-                    eu_v = int(_aq_pick("current_eu_aqi", "eu_aqi") or 0)
+                    raw_aqi = _aq_pick("current_us_aqi", "us_aqi")
+                    raw_pm25 = _aq_pick("current_pm2_5", "pm2_5")
+                    raw_pm10 = _aq_pick("current_pm10", "pm10")
+                    raw_eu = _aq_pick("current_eu_aqi", "eu_aqi")
+
+                    aqi_v: int | None = int(raw_aqi) if raw_aqi is not None else None
+                    pm25_v: float | None = float(raw_pm25) if raw_pm25 is not None else None
+                    pm10_v: float | None = float(raw_pm10) if raw_pm10 is not None else None
+                    eu_v: int | None = int(raw_eu) if raw_eu is not None else None
+
                     aqi_info = state.get("aqi_info") or analyze_aqi_harm_window(metrics.points, sub_mode="us_aqi", lang=lang)
-                    peak_aqi = int(day_fc.aqi_max) if day_fc.aqi_max is not None else int(round(aqi_info["peak_val"]))
-                    lbl_hero_val.configure(text=f"{pm25_v:.1f} µg/m³" if sub_cur == "pm25" else f"{aqi_v} AQI")
-                    aqi_lbl = us_aqi_level_label(aqi_v, lang)
-                    st_txt = f"⚠ {aqi_lbl}" if aqi_v >= 101 else aqi_lbl
-                    if aqi_v >= 151:
-                        st_fg = "#E5534B" if p.is_dark else "#C92A2A"
-                    elif aqi_v >= 101:
-                        st_fg = "#E6A23C" if p.is_dark else "#B86B00"
-                    elif aqi_v <= 50:
-                        st_fg = p.accent if st == "sans" else ("#4DC474" if p.is_dark else "#1E7E3E")
+                    raw_peak = aqi_info.get("peak_val")
+                    peak_aqi: int | None = (
+                        int(day_fc.aqi_max)
+                        if day_fc.aqi_max is not None
+                        else (int(round(raw_peak)) if raw_peak is not None else None)
+                    )
+                    aqi_src = (
+                        str(getattr(w_ref, "aqi_source", "cams") or "cams")
+                        if (sp["is_now"] and w_ref is not None)
+                        else "cams"
+                    )
+
+                    if sub_cur == "pm25":
+                        lbl_hero_val.configure(text=f"{pm25_v:.1f} µg/m³" if pm25_v is not None else "-- µg/m³")
                     else:
-                        st_fg = p.accent
+                        lbl_hero_val.configure(text=f"{aqi_v} AQI" if aqi_v is not None else "--")
+
+                    if aqi_v is not None:
+                        aqi_lbl = us_aqi_level_label(aqi_v, lang)
+                        st_txt = f"⚠ {aqi_lbl}" if aqi_v >= 101 else aqi_lbl
+                        if aqi_v >= 151:
+                            st_fg = "#E5534B" if p.is_dark else "#C92A2A"
+                        elif aqi_v >= 101:
+                            st_fg = "#E6A23C" if p.is_dark else "#B86B00"
+                        elif aqi_v <= 50:
+                            st_fg = p.accent if st == "sans" else ("#4DC474" if p.is_dark else "#1E7E3E")
+                        else:
+                            st_fg = p.accent
+                    else:
+                        st_txt = "No AQI data" if is_en else "Chưa có dữ liệu AQI"
+                        st_fg = p.muted
                     lbl_time_status.configure(text=st_txt, fg=st_fg)
+
+                    pm25_s = f"{pm25_v:.1f}" if pm25_v is not None else "--"
+                    pm10_s = f"{pm10_v:.1f}" if pm10_v is not None else "--"
+                    eu_s = str(eu_v) if eu_v is not None else "--"
+                    peak_s = str(peak_aqi) if peak_aqi is not None else "--"
+                    src_pfx = "CAMS " if aqi_src == "waqi" else ""
                     if is_en:
                         lbl_hero_sub.configure(
-                            text=f"PM2.5: {pm25_v:.1f} · PM10: {pm10_v:.1f} µg/m³  |  EU AQI: {eu_v} · Peak: {peak_aqi}"
+                            text=f"{src_pfx}PM2.5: {pm25_s} · PM10: {pm10_s} µg/m³  |  EU AQI: {eu_s} · Peak: {peak_s}"
                         )
                     else:
                         lbl_hero_sub.configure(
-                            text=f"PM2.5: {pm25_v:.1f} · PM10: {pm10_v:.1f} µg/m³  |  EU AQI: {eu_v} · Đỉnh: {peak_aqi}"
+                            text=f"{src_pfx}PM2.5: {pm25_s} · PM10: {pm10_s} µg/m³  |  EU AQI: {eu_s} · Đỉnh: {peak_s}"
                         )
                     poll_map = {
                         "pm2_5": (_aq_pick("current_pm2_5", "pm2_5"), _aq_pick("current_us_aqi_pm2_5", "us_aqi_pm2_5")),
@@ -1881,12 +3962,20 @@ class ESLDeskWidget:
                         is_dragging=bool(getattr(win, "_is_dragging", False)),
                         time_str=sp["time_str"],
                         harm_window_str=str(aqi_info.get("window_str") or ""),
+                        aqi_source=aqi_src,
+                        pollutants_source="cams",
                     )
                     ab_bg, ab_bd, ab_fg = _aqi_banner_colors(str(adv["severity"]))
                     cul_fg = p.muted if adv["severity"] == "moderate" else ab_fg
+                    banner_txt = str(adv["banner_title"])
+                    if banner_txt.startswith("ℹ "):
+                        banner_txt = banner_txt[2:]
                     aqi_alert_box.configure(bg=ab_bg, highlightbackground=ab_bd)
-                    lbl_aqi_warn.configure(text=str(adv["banner_title"]), bg=ab_bg, fg=ab_fg)
+                    aqi_hdr_row.configure(bg=ab_bg)
+                    _refresh_aqi_info_icon(ab_fg, ab_bg)
+                    lbl_aqi_warn.configure(text=banner_txt, bg=ab_bg, fg=ab_fg)
                     lbl_aqi_culprit.configure(text=str(adv["culprits_line"]), bg=ab_bg, fg=cul_fg)
+                    state["last_aqi_ctx"] = (w_ref, adv, acc_info, day_fc, aqi_v)
                 lbl_caption.configure(text=acc_info["caption_line"])
             elif m_cur == "uv":
                 uv_v = w_ref.current_uv if (sp["is_now"] and w_ref and w_ref.current_uv > 0) else sp["uv_index"]
@@ -2071,21 +4160,23 @@ class ESLDeskWidget:
             except tk.TclError:
                 return
             win.update_idletasks()
-            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-            pop_w = min(max(462, win.winfo_reqwidth() + 2), sw - 20)
-            pop_h = min(max(360, win.winfo_reqheight() + 2), sh - 56)
+            wx, wy = self.root.winfo_x(), self.root.winfo_y()
+            ww, wh = self.root.winfo_width(), self.root.winfo_height()
+            hwnd = self._window_hwnd(self.root)
+            wa_l, wa_t, wa_r, wa_b = get_work_area_for_rect(wx, wy, max(1, ww), max(1, wh), hwnd=hwnd)
+            max_w = max(320, (wa_r - wa_l) - 20)
+            max_h = max(280, (wa_b - wa_t) - 20)
+            pop_w = min(max(462, win.winfo_reqwidth() + 2), max_w)
+            pop_h = min(max(360, win.winfo_reqheight() + 18), max_h)
             if reposition:
-                wx, wy = self.root.winfo_x(), self.root.winfo_y()
-                ww, wh = self.root.winfo_width(), self.root.winfo_height()
-                px = max(10, min(wx, sw - pop_w - 12))
-                if ww > 50:
-                    px = max(10, min(wx + max(0, (ww - pop_w) // 2), sw - pop_w - 12))
+                px = wx + max(0, (ww - pop_w) // 2) if ww > 50 else wx
                 py = wy + wh + 6
-                if py + pop_h > sh - 44:
-                    py = max(10, wy - pop_h - 6)
+                if py + pop_h > wa_b - 6:
+                    py = wy - pop_h - 6
             else:
-                px = max(10, min(win.winfo_x(), sw - pop_w - 12))
-                py = max(10, min(win.winfo_y(), sh - pop_h - 44))
+                px = win.winfo_x()
+                py = win.winfo_y()
+            px, py = clamp_rect_to_visible_work_area(px, py, pop_w, pop_h, hwnd=hwnd)
             win.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
 
         def _refresh_segmented_ui() -> None:
@@ -2117,12 +4208,21 @@ class ESLDeskWidget:
                 day_fc_cur: DayForecast = state["fc"]
                 day_off = (day_fc_cur.date_obj - self._active_now().date()).days
                 opts = [("us_aqi", "US AQI"), ("pm25", "PM2.5 (µg/m³)")]
-                cap_txt = aqi_accuracy_info(
-                    w_ref.aqi_domain if w_ref else "cams_global",
-                    w_ref.aqi_grid_distance_km if w_ref else None,
-                    day_offset=day_off,
-                    lang=lang,
-                )["caption_line"]
+                if w_ref is not None:
+                    cap_txt = aqi_accuracy_info(
+                        w_ref.aqi_domain,
+                        w_ref.aqi_grid_distance_km,
+                        day_offset=day_off,
+                        lang=lang,
+                        source=str(getattr(w_ref, "aqi_source", "cams") or "cams"),
+                        station_name=str(getattr(w_ref, "aqi_station_name", "") or ""),
+                        station_time=str(getattr(w_ref, "aqi_station_time", "") or ""),
+                        station_distance_km=getattr(w_ref, "aqi_station_distance_km", None),
+                        attributions=list(getattr(w_ref, "aqi_attributions", []) or []),
+                        stale=bool(getattr(w_ref, "aqi_stale", False)),
+                    )["caption_line"]
+                else:
+                    cap_txt = aqi_accuracy_info("cams_global", None, day_offset=day_off, lang=lang)["caption_line"]
             elif m_cur == "uv":
                 cap_txt = "Hourly ultraviolet index." if is_en else "Chỉ số tia cực tím (UV) theo giờ."
                 info_bar = "0–2 Low · 3–5 Mod · 6–7 High · 8–10 V.High · 11+ Ext" if is_en else "0–2 Thấp · 3–5 TB · 6–7 Cao · 8–10 Rất cao · 11+ Cực cao"
@@ -2190,7 +4290,7 @@ class ESLDeskWidget:
                 )
                 seg_lbls[0].unbind("<Button-1>")
 
-        def _rebuild_chart_and_controls() -> None:
+        def _rebuild_chart_and_controls(allow_fit: bool = True) -> None:
             day_fc: DayForecast = state["fc"]
             if not getattr(win, "_is_dragging", False):
                 state["hour_f"] = _default_hour_for(day_fc)
@@ -2252,8 +4352,8 @@ class ESLDeskWidget:
                 is_dark=p.is_dark,
                 now_hour=nh,
                 current_override=cur_ovr,
-                width=chart_w,
-                height=chart_h,
+                width=int(state["chart_w"]),
+                height=int(state["chart_h"]),
                 scale=4,
                 bg_hex=p.card,
                 style=st,
@@ -2262,8 +4362,17 @@ class ESLDeskWidget:
                 muted_hex=p.muted,
             )
             state["metrics_obj"] = metrics
-            state["uv_info"] = analyze_uv_harm_window(metrics.points, lang=lang) if m_cur == "uv" else None
-            state["aqi_info"] = analyze_aqi_harm_window(metrics.points, sub_mode="us_aqi", lang=lang) if m_cur == "aqi" else None
+            next_pt0 = getattr(day_fc, "next_hour_0", None)
+            state["uv_info"] = (
+                analyze_uv_harm_window(metrics.points, lang=lang, next_hour_0=next_pt0)
+                if m_cur == "uv"
+                else None
+            )
+            state["aqi_info"] = (
+                analyze_aqi_harm_window(metrics.points, sub_mode="us_aqi", lang=lang, next_hour_0=next_pt0)
+                if m_cur == "aqi"
+                else None
+            )
             tk_chart = ImageTk.PhotoImage(chart_im, master=win)
 
             dot_outer = p.card if p.is_dark else "#FFFFFF"
@@ -2313,8 +4422,100 @@ class ESLDeskWidget:
 
             _refresh_segmented_ui()
             _update_scrubber_and_hero(state["hour_f"])
-            if state.get("popup_ready"):
+            if allow_fit and state.get("popup_ready") and not state.get("user_resized"):
                 _fit_popup_geometry(reposition=False)
+
+        def _cancel_wx_resize_timer() -> None:
+            aid = state.get("resize_after_id")
+            if aid is not None:
+                state["resize_after_id"] = None
+                try:
+                    win.after_cancel(aid)
+                except Exception:
+                    pass
+
+        def _on_wx_chart_resize(event: tk.Event) -> None:
+            if not state.get("popup_ready") or self._closing or self._exiting:
+                return
+            nw = int(getattr(event, "width", 0))
+            nh = int(getattr(event, "height", 0))
+            if nw < 320 or nh < 150:
+                return
+            if abs(nw - int(state["chart_w"])) < 6 and abs(nh - int(state["chart_h"])) < 6:
+                return
+            state["user_resized"] = True
+            _cancel_wx_resize_timer()
+
+            def _apply_wx_resize(target_w: int = nw, target_h: int = nh) -> None:
+                state["resize_after_id"] = None
+                if self._closing or self._exiting:
+                    return
+                try:
+                    if not win.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                # Read latest live container size to stay strictly inside bounds (no feedback loop)
+                cur_w = max(320, int(chart_wrap.winfo_width() or target_w))
+                cur_h = max(150, int(chart_wrap.winfo_height() or target_h))
+                if abs(cur_w - int(state["chart_w"])) < 6 and abs(cur_h - int(state["chart_h"])) < 6:
+                    return
+                state["chart_w"] = cur_w
+                state["chart_h"] = cur_h
+                chart_canvas.configure(width=cur_w, height=cur_h)
+                _rebuild_chart_and_controls(allow_fit=False)
+
+            state["resize_after_id"] = win.after(70, _apply_wx_resize)
+
+        chart_wrap.bind("<Configure>", _on_wx_chart_resize)
+        def _cancel_wx_timers() -> None:
+            for k_aid in ("resize_after_id", "tick_after_id"):
+                aid = state.get(k_aid)
+                if aid is not None:
+                    state[k_aid] = None
+                    try:
+                        win.after_cancel(aid)
+                    except Exception:
+                        pass
+
+        def _cleanup_wx_popup(e: tk.Event) -> None:
+            if e.widget is not win:
+                return
+            _cancel_wx_timers()
+            for w_ref in (btn_metric_menu, btn_aqi_info, lbl_hero_icon, chart_canvas):
+                for r_attr in ("_pill_refs", "_icon_refs", "_icon_ref", "_chart_img_ref", "_scrub_refs"):
+                    if hasattr(w_ref, r_attr):
+                        setattr(w_ref, r_attr, None)
+            for _d_obj, p_lbl in day_pills:
+                if hasattr(p_lbl, "_pill_refs"):
+                    p_lbl._pill_refs = None  # type: ignore[attr-defined]
+            day_pills.clear()
+            for _w_idx, w_lbl in week_switch_pills:
+                if hasattr(w_lbl, "_pill_refs"):
+                    w_lbl._pill_refs = None  # type: ignore[attr-defined]
+            week_switch_pills.clear()
+            state["chip_time_tk"] = None
+            state["chip_now_tk"] = None
+            state["metrics_obj"] = None
+            state["last_aqi_ctx"] = None
+            for attr in (
+                "_weather_state",
+                "_cancel_resize_timer_fn",
+                "_rebuild_chart_fn",
+                "_switch_week_fn",
+                "_week_switch_pills",
+                "_refresh_live_fn",
+                "_open_aqi_details_fn",
+                "_aqi_info_btn",
+                "_chart_wrap",
+                "_chart_canvas",
+            ):
+                if hasattr(win, attr):
+                    setattr(win, attr, None)
+
+        win.bind("<Destroy>", _cleanup_wx_popup, add="+")
+        win._cancel_resize_timer_fn = _cancel_wx_resize_timer  # type: ignore[attr-defined]
+        win._rebuild_chart_fn = _rebuild_chart_and_controls  # type: ignore[attr-defined]
 
         def _switch_metric(mk: str) -> None:
             _close_metric_menu()
@@ -2331,6 +4532,28 @@ class ESLDeskWidget:
             state["sub_by_metric"][mk] = sk
             _save_popup_prefs()
             _rebuild_chart_and_controls()
+
+        def _switch_week(wi: int) -> None:
+            if not (0 <= wi < len(week_lists)):
+                return
+            if state["week_idx"] == wi:
+                return
+            state["week_idx"] = wi
+            for idx_w, w_lbl in week_switch_pills:
+                _style_pill_widget(w_lbl, idx_w == wi, w_pad=10, h_px=22, rad=day_r)
+            cur_list = week_lists[wi]
+            if cur_list and not any(d.date_obj == state["fc"].date_obj for d in cur_list):
+                target_df = cur_list[0]
+                state["fc"] = target_df
+                state["hour_f"] = _default_hour_for(target_df)
+                self._detail_key = ("weather", target_df.date_obj)
+                self.selected_weather_date = target_df.date_obj
+                self._redraw_from_state()
+            _populate_day_strip()
+            _rebuild_chart_and_controls()
+
+        win._switch_week_fn = _switch_week  # type: ignore[attr-defined]
+        win._week_switch_pills = week_switch_pills  # type: ignore[attr-defined]
 
         def _select_day(df: DayForecast) -> None:
             state["fc"] = df
@@ -2356,8 +4579,8 @@ class ESLDeskWidget:
             if metrics.now_hour is not None and abs(raw_h - metrics.now_hour) < 0.25:
                 hf = metrics.now_hour
             else:
-                hf = round(raw_h * 12.0) / 12.0
-            state["hour_f"] = max(0.0, min(23.0, hf))
+                hf = round(raw_h * 60.0) / 60.0
+            state["hour_f"] = max(0.0, min(MAX_SCRUB_HOUR, hf))
             _update_scrubber_and_hero(state["hour_f"])
 
         def _on_scrub_release(_event: tk.Event | None = None) -> None:
@@ -2380,6 +4603,7 @@ class ESLDeskWidget:
         _rebuild_chart_and_controls()
 
         def _tick_live_now() -> None:
+            state["tick_after_id"] = None
             try:
                 if not win.winfo_exists():
                     return
@@ -2392,134 +4616,636 @@ class ESLDeskWidget:
                 if cur_key != state.get("last_now_min"):
                     state["hour_f"] = _default_hour_for(day_fc)
                     _rebuild_chart_and_controls()
-            win.after(30_000, _tick_live_now)
+            state["tick_after_id"] = win.after(30_000, _tick_live_now)
 
-        win.after(30_000, _tick_live_now)
+        state["tick_after_id"] = win.after(30_000, _tick_live_now)
 
         _fit_popup_geometry(reposition=True)
         state["popup_ready"] = True
         self._reveal_popup_window(win)
 
-    def _open_system_detail_popup(self, kind: str) -> None:
-        th = self._active_theme
-        is_en = self._lang() == "en"
-        titles = (
-            {"ram": "Top RAM Usage", "cpu": "Top CPU Usage", "gpu": "GPU & Graphics Usage"}
-            if is_en
-            else {"ram": "Ứng dụng đang dùng RAM", "cpu": "Ứng dụng đang dùng CPU", "gpu": "Ứng dụng đang dùng GPU"}
-        )
-        win = self._create_popup_window(titles.get(kind, "System" if is_en else "Tiến trình hệ thống"), 390, 300)
-        self._detail_key = ("sys", kind)
+    def _open_system_detail_popup(self, kind: str, expand_chart: bool = False) -> None:
+        from tkinter import font as _tkf
 
-        header = tk.Frame(win, bg=th.paper, padx=12, pady=8)
+        self._cancel_sys_chart_timer()
+        self._cancel_sys_info_timer()
+        th = self._active_theme
+        p = self._dialog_palette(style_override=th.style, theme_override="dark" if th.is_dark else "light")
+        st = "sans" if th.style in ("esl", "sans") else th.style
+        lang = self._lang()
+        is_en = lang == "en"
+        titles = (
+            {
+                "ram": "Top RAM Usage",
+                "cpu": "Top CPU Usage",
+                "gpu": "GPU & Graphics Usage",
+                "net": "Network Speed (Total)",
+            }
+            if is_en
+            else {
+                "ram": "Ứng dụng đang dùng RAM",
+                "cpu": "Ứng dụng đang dùng CPU",
+                "gpu": "Ứng dụng đang dùng GPU",
+                "net": "Tốc độ mạng (Toàn máy)",
+            }
+        )
+        title_txt = titles.get(kind, "System" if is_en else "Tiến trình hệ thống")
+        chart_lbl_show = "60s Chart" if is_en else "Biểu đồ 60s"
+        chart_lbl_hide = "Show Info" if is_en else "Xem thông tin"
+        refresh_lbl = "Refresh" if is_en else "Làm mới"
+        info_cadence_ms = {"net": 1500, "ram": 2500, "cpu": 3000, "gpu": 4000}.get(kind, 3000)
+
+        win = self._create_popup_window(title_txt, 540, 380, resizable=True, min_w=460, min_h=320)
+        self._detail_key = ("sys", kind)
+        self._sys_chart_expanded = bool(expand_chart)
+        win._popup_style_key = (th.style, th.is_dark, lang)  # type: ignore[attr-defined]
+        win._sys_chart_expanded = self._sys_chart_expanded  # type: ignore[attr-defined]
+        win._sys_chart_tick_count = 0  # type: ignore[attr-defined]
+        win._sys_info_tick_count = 0  # type: ignore[attr-defined]
+        win._proc_scan_count = 0  # type: ignore[attr-defined]
+        win._sys_user_resized = False  # type: ignore[attr-defined]
+        win._sys_resize_after_id = None  # type: ignore[attr-defined]
+        win._sys_last_chart_size = (0, 0)  # type: ignore[attr-defined]
+        scan_in_flight = [False]
+        win._scan_in_flight_ref = scan_in_flight  # type: ignore[attr-defined]
+
+        # Measure real font widths at current DPI / tk scaling so nothing ever clips
+        f_title = _tkf.Font(root=win, font=("Segoe UI", 11, "bold"))
+        f_btn = _tkf.Font(root=win, font=("Segoe UI", 8, "bold"))
+        btn_chart_w = max(f_btn.measure(chart_lbl_show), f_btn.measure(chart_lbl_hide)) + 26
+        btn_ref_w = f_btn.measure(refresh_lbl) + 24
+        title_w = f_title.measure(title_txt) + 12
+        single_row_need = title_w + btn_chart_w + btn_ref_w + 56
+        pop_w = max(540, min(660, single_row_need))
+        wrap_buttons = single_row_need > 660
+
+        shell = tk.Frame(win, bg=p.shell, padx=10, pady=10)
+        shell.pack(fill="both", expand=True)
+        card = tk.Frame(shell, bg=p.card, highlightbackground=p.border, highlightthickness=1)
+        card.pack(fill="both", expand=True)
+
+        header = tk.Frame(card, bg=p.card, padx=14, pady=10)
         header.pack(fill="x")
         lbl_title = tk.Label(
             header,
-            text=titles.get(kind, "System" if is_en else "Hệ thống"),
+            text=title_txt,
             font=("Segoe UI", 11, "bold"),
-            fg=th.accent,
-            bg=th.paper,
+            fg=p.accent,
+            bg=p.card,
+            anchor="w",
         )
-        lbl_title.pack(side="left")
+        if wrap_buttons:
+            lbl_title.pack(side="top", fill="x", anchor="w", pady=(0, 6))
+            btn_bar = tk.Frame(header, bg=p.card)
+            btn_bar.pack(side="top", fill="x")
+        else:
+            lbl_title.pack(side="left", fill="x", expand=True)
+            btn_bar = tk.Frame(header, bg=p.card)
+            btn_bar.pack(side="right")
 
-        btn_refresh = ttk.Button(header, text="Refresh" if is_en else "Làm mới", width=9)
-        btn_refresh.pack(side="right")
+        btn_refresh_ref: list[tk.Label] = []
+        btn_chart_ref: list[tk.Label] = []
 
-        tk.Frame(win, bg=th.ink, height=1).pack(fill="x", padx=12)
+        def _fit_sys_popup() -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            if getattr(win, "_sys_user_resized", False):
+                return
+            win.update_idletasks()
+            hwnd = self._window_hwnd(self.root)
+            req_w = max(pop_w, win.winfo_reqwidth() + 4)
+            req_h = max(380, win.winfo_reqheight() + 24)
+            wx, wy = self.root.winfo_x(), self.root.winfo_y()
+            ww, wh = self.root.winfo_width(), self.root.winfo_height()
+            wa_l, wa_t, wa_r, wa_b = get_work_area_for_rect(wx, wy, max(1, ww), max(1, wh), hwnd=hwnd)
+            pw = min(req_w, max(460, wa_r - wa_l - 20))
+            ph = min(req_h, max(320, wa_b - wa_t - 20))
+            px, py = clamp_rect_to_visible_work_area(win.winfo_x(), win.winfo_y(), pw, ph, hwnd=hwnd)
+            win.geometry(f"{pw}x{ph}+{px}+{py}")
 
+        tk.Frame(card, bg=p.divider, height=1).pack(fill="x", padx=14)
+
+        # Full-height 60s sparkline container (replaces Info view completely when expanded)
+        chart_frame = tk.Frame(card, bg=p.card, padx=14, pady=10)
+        chart_lbl = tk.Label(chart_frame, bg=p.card, bd=0, highlightthickness=0)
+        chart_lbl.pack(fill="both", expand=True)
+
+        body_wrap = tk.Frame(card, bg=p.card)
+        body_wrap.pack(fill="both", expand=True)
         body = tk.Text(
-            win,
+            body_wrap,
             wrap="word",
-            bg=th.paper,
-            fg=th.ink,
+            bg=p.card,
+            fg=p.ink,
             font=("Consolas", 9),
             bd=0,
-            padx=12,
-            pady=8,
+            padx=14,
+            pady=10,
+            height=11 if kind != "net" else 10,
             highlightthickness=0,
         )
         body.pack(fill="both", expand=True)
-        body.tag_configure("hdr", font=("Segoe UI", 9, "bold"), foreground=th.accent)
-        body.tag_configure("note", font=("Segoe UI", 9), foreground=th.muted)
+        body.tag_configure("hdr", font=("Segoe UI", 9, "bold"), foreground=p.accent)
+        body.tag_configure("note", font=("Segoe UI", 9), foreground=p.muted)
+        body.tag_configure("big", font=("Segoe UI", 13, "bold"), foreground=p.ink)
+        body.tag_configure("down", font=("Segoe UI", 12, "bold"), foreground="#2563EB" if not p.is_dark else "#60A5FA")
+        body.tag_configure("up", font=("Segoe UI", 12, "bold"), foreground="#059669" if not p.is_dark else "#34D399")
+        body.tag_configure("stat_lbl", font=("Segoe UI", 9), foreground=p.muted)
+        body.tag_configure("stat_val", font=("Consolas", 9, "bold"), foreground=p.ink)
+        body.tag_configure("err", font=("Segoe UI", 9), foreground=p.danger_fg)
+        win._body_wrap = body_wrap  # type: ignore[attr-defined]
+        win._chart_frame = chart_frame  # type: ignore[attr-defined]
+        win._body_text = body  # type: ignore[attr-defined]
 
-        def _load() -> None:
-            body.configure(state="normal")
-            body.delete("1.0", "end")
-            body.insert("end", "Đang quét các ứng dụng đang chạy...\n", "note")
-            body.configure(state="disabled")
-            btn_refresh.configure(state="disabled")
+        def _cancel_sys_resize_timer() -> None:
+            aid = getattr(win, "_sys_resize_after_id", None)
+            if aid is not None:
+                win._sys_resize_after_id = None  # type: ignore[attr-defined]
+                try:
+                    win.after_cancel(aid)
+                except Exception:
+                    pass
 
-            def _worker() -> None:
-                if kind == "ram":
-                    rows = top_ram_processes(12)
-                    extra = None
-                elif kind == "cpu":
-                    rows = top_cpu_processes(1.5, 12)
-                    extra = None
-                else:
-                    nv_apps, win_apps = top_gpu_processes(12)
-                    rows = nv_apps
-                    extra = win_apps
+        def _render_chart_only(force_size: tuple[int, int] | None = None) -> None:
+            if self._closing or self._exiting or not self._sys_chart_expanded:
+                return
+            try:
+                if not win.winfo_exists():
+                    self._cancel_sys_chart_timer()
+                    return
+            except tk.TclError:
+                self._cancel_sys_chart_timer()
+                return
+            samples = self.sys_monitor.get_history(window_sec=60.0)
+            latest_s = self.sys_monitor.latest() or self._last_stats
+            gpu_avail = bool(latest_s is not None and latest_s.gpu_pct is not None)
+            if force_size is not None:
+                cw, ch = force_size
+            else:
+                fw = int(chart_frame.winfo_width()) if chart_frame.winfo_ismapped() else 0
+                fh = int(chart_frame.winfo_height()) if chart_frame.winfo_ismapped() else 0
+                cw = max(360, fw - 30) if fw >= 100 else max(460, pop_w - 50)
+                ch = max(190, fh - 22) if fh >= 100 else 255
+            win._sys_last_chart_size = (cw, ch)  # type: ignore[attr-defined]
+            img = render_system_sparkline(
+                kind,
+                samples,
+                width=cw,
+                height=ch,
+                style=st,
+                is_dark=p.is_dark,
+                lang=lang,
+                gpu_available=gpu_avail,
+            )
+            tk_img = ImageTk.PhotoImage(img, master=win)
+            chart_lbl._chart_ref = tk_img  # type: ignore[attr-defined]
+            chart_lbl.configure(image=tk_img)
+            win._sys_chart_tick_count = int(getattr(win, "_sys_chart_tick_count", 0)) + 1  # type: ignore[attr-defined]
 
-                def _render_rows() -> None:
+        def _on_sys_chart_configure(event: tk.Event) -> None:
+            if self._closing or self._exiting or not self._sys_chart_expanded:
+                return
+            fw = int(getattr(event, "width", 0))
+            fh = int(getattr(event, "height", 0))
+            if fw < 100 or fh < 100:
+                return
+            target_w = max(360, fw - 30)
+            target_h = max(190, fh - 22)
+            last_w, last_h = getattr(win, "_sys_last_chart_size", (0, 0))
+            if abs(target_w - last_w) < 6 and abs(target_h - last_h) < 6:
+                return
+            if last_w > 0:
+                win._sys_user_resized = True  # type: ignore[attr-defined]
+            _cancel_sys_resize_timer()
+
+            def _apply_sys_resize() -> None:
+                win._sys_resize_after_id = None  # type: ignore[attr-defined]
+                if self._closing or self._exiting or not self._sys_chart_expanded or self._detail_win is not win:
+                    return
+                try:
                     if not win.winfo_exists():
                         return
-                    btn_refresh.configure(state="normal")
-                    body.configure(state="normal")
-                    body.delete("1.0", "end")
+                except tk.TclError:
+                    return
+                cw_now = max(360, int(chart_frame.winfo_width()) - 30)
+                ch_now = max(190, int(chart_frame.winfo_height()) - 22)
+                lw_now, lh_now = getattr(win, "_sys_last_chart_size", (0, 0))
+                if abs(cw_now - lw_now) < 6 and abs(ch_now - lh_now) < 6:
+                    return
+                _render_chart_only(force_size=(cw_now, ch_now))
 
+            win._sys_resize_after_id = win.after(60, _apply_sys_resize)  # type: ignore[attr-defined]
+
+        chart_frame.bind("<Configure>", _on_sys_chart_configure)
+        win._cancel_sys_resize_timer_fn = _cancel_sys_resize_timer  # type: ignore[attr-defined]
+        win._render_chart_fn = _render_chart_only  # type: ignore[attr-defined]
+
+        def _schedule_chart_tick() -> None:
+            self._cancel_sys_chart_timer()
+            if self._closing or self._exiting or not self._sys_chart_expanded:
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+
+            def _tick() -> None:
+                self._sys_chart_after_id = None
+                if (
+                    self._closing
+                    or self._exiting
+                    or not self._is_visible
+                    or not self._sys_chart_expanded
+                    or self._detail_win is not win
+                ):
+                    return
+                try:
+                    if not win.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                _render_chart_only()
+                _schedule_chart_tick()
+
+            self._sys_chart_after_id = self._after(2000, _tick)
+
+        def _schedule_info_tick() -> None:
+            self._cancel_sys_info_timer()
+            if self._closing or self._exiting or self._sys_chart_expanded:
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+
+            def _info_tick() -> None:
+                self._sys_info_after_id = None
+                if (
+                    self._closing
+                    or self._exiting
+                    or not self._is_visible
+                    or self._sys_chart_expanded
+                    or self._detail_win is not win
+                ):
+                    return
+                try:
+                    if not win.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                _load(silent=True)
+                _schedule_info_tick()
+
+            self._sys_info_after_id = self._after(info_cadence_ms, _info_tick)
+
+        def _set_chart_expanded(expanded: bool) -> None:
+            self._sys_chart_expanded = bool(expanded)
+            win._sys_chart_expanded = self._sys_chart_expanded  # type: ignore[attr-defined]
+            if btn_chart_ref:
+                btn_chart_ref[0].configure(text=chart_lbl_hide if self._sys_chart_expanded else chart_lbl_show)
+            if self._sys_chart_expanded:
+                self._cancel_sys_info_timer()
+                body_wrap.pack_forget()
+                chart_frame.pack(fill="both", expand=True)
+                _render_chart_only()
+                _schedule_chart_tick()
+            else:
+                self._cancel_sys_chart_timer()
+                _cancel_sys_resize_timer()
+                chart_frame.pack_forget()
+                body_wrap.pack(fill="both", expand=True)
+                _load(silent=True)
+                _schedule_info_tick()
+            _fit_sys_popup()
+
+        def _toggle_chart() -> None:
+            _set_chart_expanded(not self._sys_chart_expanded)
+
+        def _render_net_summary() -> None:
+            try:
+                y_prev = float(body.yview()[0])
+            except Exception:
+                y_prev = 0.0
+            stats = self.sys_monitor.latest() or self._last_stats
+            down_bps = getattr(stats, "net_down_bytes_per_sec", None) if stats is not None else None
+            up_bps = getattr(stats, "net_up_bytes_per_sec", None) if stats is not None else None
+            down_s = format_net_speed(down_bps, lang=lang)
+            up_s = format_net_speed(up_bps, lang=lang)
+
+            net_hist = self.sys_monitor.get_history(window_sec=60.0)
+            net_st = compute_sparkline_stats("net", net_hist)
+            d_info = net_st.get("down") or {}
+            u_info = net_st.get("up") or {}
+            d_avg_s = format_net_speed(d_info.get("avg"), lang=lang) if d_info.get("avg") is not None else "--"
+            d_pk_s = format_net_speed(d_info.get("peak"), lang=lang) if d_info.get("peak") is not None else "--"
+            u_avg_s = format_net_speed(u_info.get("avg"), lang=lang) if u_info.get("avg") is not None else "--"
+            u_pk_s = format_net_speed(u_info.get("peak"), lang=lang) if u_info.get("peak") is not None else "--"
+            lbl_avg = "60s Avg" if is_en else "TB 60s"
+            lbl_peak = "60s Peak" if is_en else "Đỉnh 60s"
+
+            body.configure(state="normal")
+            body.delete("1.0", "end")
+            body.insert(
+                "end",
+                ("Total machine traffic (all interfaces)\n\n" if is_en else "Tổng lưu lượng toàn máy (tất cả giao diện mạng)\n\n"),
+                "hdr",
+            )
+            body.insert("end", f"↓  {'Download' if is_en else 'Tải xuống'}:  ", "note")
+            body.insert("end", f"{down_s}\n", "down")
+            body.insert("end", f"    {lbl_avg}: ", "stat_lbl")
+            body.insert("end", f"{d_avg_s}   ", "stat_val")
+            body.insert("end", f"{lbl_peak}: ", "stat_lbl")
+            body.insert("end", f"{d_pk_s}\n\n", "stat_val")
+
+            body.insert("end", f"↑  {'Upload' if is_en else 'Tải lên'}:      ", "note")
+            body.insert("end", f"{up_s}\n", "up")
+            body.insert("end", f"    {lbl_avg}: ", "stat_lbl")
+            body.insert("end", f"{u_avg_s}   ", "stat_val")
+            body.insert("end", f"{lbl_peak}: ", "stat_lbl")
+            body.insert("end", f"{u_pk_s}\n\n", "stat_val")
+
+            if down_bps is None and up_bps is None:
+                body.insert(
+                    "end",
+                    (
+                        "Waiting for the next network sample or no active network interface.\n"
+                        if is_en
+                        else "Đang chờ mẫu đo tiếp theo hoặc chưa phát hiện giao diện mạng hoạt động.\n"
+                    ),
+                    "note",
+                )
+            else:
+                body.insert(
+                    "end",
+                    (
+                        "Units use decimal SI (1 KB/s = 1,000 B/s). Per-app network breakdown is not estimated.\n"
+                        if is_en
+                        else "Đơn vị theo hệ thập phân SI (1 KB/s = 1.000 B/s). Không ước lượng lưu lượng theo từng ứng dụng.\n"
+                    ),
+                    "note",
+                )
+            body.configure(state="disabled")
+            try:
+                body.yview_moveto(y_prev)
+            except Exception:
+                pass
+            win._sys_info_tick_count = int(getattr(win, "_sys_info_tick_count", 0)) + 1  # type: ignore[attr-defined]
+
+        def _load(silent: bool = False) -> None:
+            if kind == "net":
+                _render_net_summary()
+                if self._sys_chart_expanded:
+                    _render_chart_only()
+                return
+
+            if scan_in_flight[0]:
+                return
+            scan_in_flight[0] = True
+
+            if not silent:
+                body.configure(state="normal")
+                body.delete("1.0", "end")
+                body.insert(
+                    "end",
+                    "Scanning running applications...\n" if is_en else "Đang quét các ứng dụng đang chạy...\n",
+                    "note",
+                )
+                body.configure(state="disabled")
+                if btn_refresh_ref:
+                    btn_refresh_ref[0]._enabled = False  # type: ignore[attr-defined]
+                    btn_refresh_ref[0].configure(fg=p.subtle, cursor="arrow")
+
+            result_q: queue.SimpleQueue[tuple[str, list, object]] = queue.SimpleQueue()
+
+            def _worker() -> None:
+                win._proc_scan_count = int(getattr(win, "_proc_scan_count", 0)) + 1  # type: ignore[attr-defined]
+                err_msg = ""
+                rows = []
+                extra = None
+                try:
                     if kind == "ram":
-                        body.insert("end", f"{'Ứng dụng':<24} {'RAM':>9}  {'%':>5}\n", "hdr")
-                        for r in rows:
-                            cnt = f" ({r['count']})" if r["count"] > 1 else ""
-                            name = (r["name"][:20] + cnt)[:24]
-                            val = f"{r['mb']/1024:.2f} GB" if r["mb"] >= 1024 else f"{r['mb']:.0f} MB"
-                            body.insert("end", f"{name:<24} {val:>9}  {r['pct']:>4.1f}%\n")
+                        rows = top_ram_processes(12)
                     elif kind == "cpu":
-                        body.insert("end", f"{'Ứng dụng':<26} {'CPU %':>8}\n", "hdr")
-                        if not rows:
-                            body.insert("end", "Các tiến trình đều đang nhàn (< 0.1%).\n", "note")
-                        for r in rows:
-                            cnt = f" ({r['count']})" if r["count"] > 1 else ""
-                            name = (r["name"][:22] + cnt)[:26]
-                            body.insert("end", f"{name:<26} {r['pct']:>7.1f}%\n")
+                        rows = top_cpu_processes(1.0, 12)
                     else:
-                        gpu_nm = self._last_stats.gpu_name if self._last_stats else "GPU"
-                        if IS_WINDOWS:
-                            body.insert("end", f"1) Card rời ({gpu_nm}):\n", "hdr")
-                            if not rows:
-                                body.insert("end", "  Đang nghỉ (0 ứng dụng dùng GPU rời).\n", "note")
-                            else:
-                                for r in rows:
-                                    body.insert(
-                                        "end",
-                                        f"  {r['name'][:20]:<20} {r['pct']:>3}%  {r['vram_mb']:>4} MB ({r['type']})\n",
-                                    )
-                            body.insert("end", "\n2) Toàn bộ GPU Windows (gồm onboard):\n", "hdr")
-                            if not extra:
-                                body.insert("end", "  Không ghi nhận ứng dụng dùng GPU đáng kể.\n", "note")
-                            else:
-                                for r in extra:
-                                    body.insert("end", f"  {r['name'][:26]:<26} {r['pct']:>5.1f}%\n")
-                        else:
-                            gpu_u = self._last_stats.gpu_pct if self._last_stats else None
-                            u_str = f"{gpu_u}%" if gpu_u is not None else "N/A"
-                            body.insert("end", f"1) Chip đồ họa macOS ({gpu_nm}): {u_str}\n", "hdr")
-                            body.insert("end", "\n2) Tiến trình tiêu thụ CPU/đồ họa cao:\n", "hdr")
-                            if not extra:
-                                body.insert("end", "  Các tiến trình đang nhàn (< 0.1%).\n", "note")
-                            else:
-                                for r in extra:
-                                    body.insert("end", f"  {r['name'][:26]:<26} {r['pct']:>5.1f}%\n")
+                        nv_apps, win_apps = top_gpu_processes(12)
+                        rows = nv_apps
+                        extra = win_apps
+                except Exception as exc:
+                    err_msg = str(exc)
+                result_q.put((err_msg, rows, extra))
 
+            def _render_rows(err_msg: str, rows: list, extra: object) -> None:
+                scan_in_flight[0] = False
+                if self._closing or self._exiting or self._detail_win is not win:
+                    return
+                try:
+                    if not win.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                if btn_refresh_ref:
+                    btn_refresh_ref[0]._enabled = True  # type: ignore[attr-defined]
+                    btn_refresh_ref[0].configure(fg=p.ink, cursor="hand2")
+                if self._sys_chart_expanded:
+                    return
+
+                try:
+                    y_prev = float(body.yview()[0])
+                except Exception:
+                    y_prev = 0.0
+
+                body.configure(state="normal")
+                body.delete("1.0", "end")
+
+                if err_msg:
+                    body.insert(
+                        "end",
+                        ("Could not read process list.\n" if is_en else "Không đọc được danh sách tiến trình.\n"),
+                        "err",
+                    )
                     body.configure(state="disabled")
+                    return
 
-                self.root.after(0, _render_rows)
+                if kind == "ram":
+                    col_app = "Application" if is_en else "Ứng dụng"
+                    body.insert("end", f"{col_app:<24} {'RAM':>9}  {'%':>5}\n", "hdr")
+                    if not rows:
+                        body.insert("end", "No data available.\n" if is_en else "Chưa có dữ liệu.\n", "note")
+                    for r in rows:
+                        cnt = f" ({r['count']})" if r["count"] > 1 else ""
+                        name = (r["name"][:20] + cnt)[:24]
+                        val = f"{r['mb']/1024:.2f} GB" if r["mb"] >= 1024 else f"{r['mb']:.0f} MB"
+                        body.insert("end", f"{name:<24} {val:>9}  {r['pct']:>4.1f}%\n")
+                elif kind == "cpu":
+                    col_app = "Application" if is_en else "Ứng dụng"
+                    body.insert("end", f"{col_app:<26} {'CPU %':>8}\n", "hdr")
+                    if not rows:
+                        body.insert(
+                            "end",
+                            "All processes are idle (< 0.1%).\n" if is_en else "Các tiến trình đều đang nhàn (< 0.1%).\n",
+                            "note",
+                        )
+                    for r in rows:
+                        cnt = f" ({r['count']})" if r["count"] > 1 else ""
+                        name = (r["name"][:22] + cnt)[:26]
+                        body.insert("end", f"{name:<26} {r['pct']:>7.1f}%\n")
+                else:
+                    latest_s = self.sys_monitor.latest() or self._last_stats
+                    gpu_nm = latest_s.gpu_name if latest_s else "GPU"
+                    if IS_WINDOWS:
+                        hdr1 = f"1) Discrete GPU ({gpu_nm}):\n" if is_en else f"1) Card rời ({gpu_nm}):\n"
+                        body.insert("end", hdr1, "hdr")
+                        if not rows:
+                            body.insert(
+                                "end",
+                                "  Idle (0 apps using discrete GPU).\n" if is_en else "  Đang nghỉ (0 ứng dụng dùng GPU rời).\n",
+                                "note",
+                            )
+                        else:
+                            for r in rows:
+                                body.insert(
+                                    "end",
+                                    f"  {r['name'][:20]:<20} {r['pct']:>3}%  {r['vram_mb']:>4} MB ({r['type']})\n",
+                                )
+                        hdr2 = "\n2) All Windows GPUs (incl. integrated):\n" if is_en else "\n2) Toàn bộ GPU Windows (gồm onboard):\n"
+                        body.insert("end", hdr2, "hdr")
+                        if not extra:
+                            body.insert(
+                                "end",
+                                "  No significant GPU activity.\n" if is_en else "  Không ghi nhận ứng dụng dùng GPU đáng kể.\n",
+                                "note",
+                            )
+                        else:
+                            for r in extra:
+                                body.insert("end", f"  {r['name'][:26]:<26} {r['pct']:>5.1f}%\n")
+                    else:
+                        gpu_u = latest_s.gpu_pct if latest_s else None
+                        u_str = f"{gpu_u}%" if gpu_u is not None else "N/A"
+                        hdr1 = f"1) Windows Graphics ({gpu_nm}): {u_str}\n" if is_en else f"1) Chip đồ họa ({gpu_nm}): {u_str}\n"
+                        body.insert("end", hdr1, "hdr")
+                        hdr2 = "\n2) Top CPU/graphics processes:\n" if is_en else "\n2) Tiến trình tiêu thụ CPU/đồ họa cao:\n"
+                        body.insert("end", hdr2, "hdr")
+                        if not extra:
+                            body.insert(
+                                "end",
+                                "  All processes are idle (< 0.1%).\n" if is_en else "  Các tiến trình đang nhàn (< 0.1%).\n",
+                                "note",
+                            )
+                        else:
+                            for r in extra:
+                                body.insert("end", f"  {r['name'][:26]:<26} {r['pct']:>5.1f}%\n")
+
+                body.configure(state="disabled")
+                try:
+                    body.yview_moveto(y_prev)
+                except Exception:
+                    pass
+                win._sys_info_tick_count = int(getattr(win, "_sys_info_tick_count", 0)) + 1  # type: ignore[attr-defined]
+
+            def _poll_scan() -> None:
+                if self._closing or self._exiting or self._detail_win is not win:
+                    scan_in_flight[0] = False
+                    return
+                try:
+                    if not win.winfo_exists():
+                        scan_in_flight[0] = False
+                        return
+                except tk.TclError:
+                    scan_in_flight[0] = False
+                    return
+                try:
+                    err_m, r_list, ex_obj = result_q.get_nowait()
+                except queue.Empty:
+                    self._after(25, _poll_scan)
+                    return
+                _render_rows(err_m, r_list, ex_obj)
 
             threading.Thread(target=_worker, daemon=True).start()
+            self._after(25, _poll_scan)
 
-        btn_refresh.configure(command=_load)
-        _load()
+        btn_ref = make_pill_button(
+            btn_bar,
+            refresh_lbl,
+            lambda: _load(silent=False),
+            bg=p.field,
+            fg=p.ink,
+            hover_bg=p.field_hover,
+            parent_bg=p.card,
+            pad_x=11,
+            height=26,
+            radius=8,
+            font=("Segoe UI", 8, "bold"),
+        )
+        btn_ref.pack(side="right")
+        btn_refresh_ref.append(btn_ref)
+
+        btn_chart = make_pill_button(
+            btn_bar,
+            chart_lbl_hide if self._sys_chart_expanded else chart_lbl_show,
+            _toggle_chart,
+            bg=p.tonal_bg,
+            fg=p.tonal_fg,
+            hover_bg=p.tonal_hover,
+            parent_bg=p.card,
+            pad_x=11,
+            height=26,
+            radius=8,
+            font=("Segoe UI", 8, "bold"),
+        )
+        chart_pill_h = int(btn_chart._pill_refs[0].height())  # type: ignore[attr-defined]
+        chart_pill_w = max(
+            int(btn_chart._pill_refs[0].width()),  # type: ignore[attr-defined]
+            max(f_btn.measure(chart_lbl_show), f_btn.measure(chart_lbl_hide)) + 26,
+        )
+        chart_im_idle = make_rounded_rect_photo(btn_bar, chart_pill_w, chart_pill_h, 8, p.tonal_bg)
+        chart_im_hover = make_rounded_rect_photo(btn_bar, chart_pill_w, chart_pill_h, 8, p.tonal_hover)
+        btn_chart._pill_refs = (chart_im_idle, chart_im_hover)  # type: ignore[attr-defined]
+        btn_chart.configure(image=chart_im_idle)
+        btn_chart.pack(side="right", padx=(0, 6))
+        btn_chart_ref.append(btn_chart)
+
+        def _cleanup_sys_popup(e: tk.Event) -> None:
+            if e.widget is not win:
+                return
+            _cancel_sys_resize_timer()
+            if self._detail_win is win:
+                self._cancel_sys_chart_timer()
+                self._cancel_sys_info_timer()
+            if hasattr(chart_lbl, "_chart_ref"):
+                chart_lbl._chart_ref = None  # type: ignore[attr-defined]
+            if hasattr(btn_chart, "_pill_refs"):
+                btn_chart._pill_refs = None  # type: ignore[attr-defined]
+            for attr in (
+                "_toggle_chart_fn",
+                "_chart_btn",
+                "_refresh_btn",
+                "_render_chart_fn",
+                "_cancel_sys_resize_timer_fn",
+                "_body_wrap",
+                "_chart_frame",
+                "_body_text",
+                "_scan_in_flight_ref",
+            ):
+                if hasattr(win, attr):
+                    setattr(win, attr, None)
+
+        win.bind("<Destroy>", _cleanup_sys_popup, add="+")
+        win._toggle_chart_fn = _toggle_chart  # type: ignore[attr-defined]
+        win._chart_btn = btn_chart  # type: ignore[attr-defined]
+        win._refresh_btn = btn_ref  # type: ignore[attr-defined]
+
+        if self._sys_chart_expanded:
+            _set_chart_expanded(True)
+        else:
+            _load(silent=False)
+            _schedule_info_tick()
+            _fit_sys_popup()
         self._reveal_popup_window(win)
 
     def _show_menu(self, event: tk.Event) -> None:
@@ -2530,6 +5256,10 @@ class ESLDeskWidget:
 
     def _apply_z_order(self) -> None:
         """Keep widget behind open windows when always_on_top is False."""
+        if not self._is_visible or self._closing or self._exiting:
+            return
+        if time.monotonic() < self._suppress_z_order_until:
+            return
         topmost = bool(self.cfg.get("always_on_top", False))
         try:
             self.root.wm_attributes("-topmost", topmost)
@@ -2572,29 +5302,29 @@ class ESLDeskWidget:
 
     def _z_order_watchdog(self) -> None:
         """Push widget behind other apps whenever foreground focus changes away."""
+        if self._closing or self._exiting:
+            return
         if not IS_WINDOWS or _USER32 is None:
             return
         try:
-            if not self.cfg.get("always_on_top", False):
+            if self._is_visible and time.monotonic() >= self._suppress_z_order_until and not self.cfg.get("always_on_top", False):
                 fg = _USER32.GetForegroundWindow()
                 if fg != self._last_fg:
                     self._last_fg = fg
                     self._apply_z_order()
         except Exception:
             pass
-        self.root.after(800, self._z_order_watchdog)
+        self._after(800, self._z_order_watchdog)
 
     def _toggle_topmost(self) -> None:
         val = bool(self.var_topmost.get())
-        self.cfg["always_on_top"] = val
-        save_config(self.cfg)
+        self._update_config(lambda c: c.__setitem__("always_on_top", val), persist=True)
         self._apply_z_order()
 
     def _send_to_back(self) -> None:
-        self.cfg["always_on_top"] = False
+        self._update_config(lambda c: c.__setitem__("always_on_top", False), persist=True)
         if hasattr(self, "var_topmost"):
             self.var_topmost.set(False)
-        save_config(self.cfg)
         if not IS_WINDOWS or _USER32 is None:
             try:
                 self.root.wm_attributes("-topmost", False)
@@ -2612,23 +5342,23 @@ class ESLDeskWidget:
             self.root.lower()
 
     def _on_style_change(self) -> None:
-        self.cfg["style"] = self.var_style.get()
-        save_config(self.cfg)
+        val = self.var_style.get()
+        self._update_config(lambda c: c.__setitem__("style", val), persist=True)
         self._redraw_from_state()
 
     def _on_theme_change(self) -> None:
-        self.cfg["theme"] = self.var_theme.get()
-        save_config(self.cfg)
+        val = self.var_theme.get()
+        self._update_config(lambda c: c.__setitem__("theme", val), persist=True)
         self._redraw_from_state()
 
     def _on_align_change(self) -> None:
-        self.cfg["owner_align"] = self.var_align.get()
-        save_config(self.cfg)
+        val = self.var_align.get()
+        self._update_config(lambda c: c.__setitem__("owner_align", val), persist=True)
         self._redraw_from_state()
 
     def _on_temp_unit_change(self) -> None:
-        self.cfg["temp_unit"] = str(self.var_temp_unit.get() or "C").upper()
-        save_config(self.cfg)
+        val = str(self.var_temp_unit.get() or "C").upper()
+        self._update_config(lambda c: c.__setitem__("temp_unit", val), persist=True)
         self._redraw_from_state()
         if (
             self._detail_win is not None
@@ -2638,13 +5368,14 @@ class ESLDeskWidget:
             and self._last_weather is not None
         ):
             target_d = self._detail_key[1]
-            fc_match = next((d for d in self._last_weather.weekly if d.date_obj == target_d), None)
+            fc_match = self._find_weather_day(self._last_weather, target_d)
             if fc_match is not None:
                 self._open_weather_detail_popup(fc_match)
 
     def _on_language_change(self) -> None:
-        self.cfg["language"] = "en" if str(self.var_lang.get()).lower() == "en" else "vi"
-        save_config(self.cfg)
+        val = "en" if str(self.var_lang.get()).lower() == "en" else "vi"
+        self._update_config(lambda c: c.__setitem__("language", val), persist=True)
+        self._sync_tray_state()
         self._build_menu()
         self._redraw_from_state()
 
@@ -2846,7 +5577,7 @@ class ESLDeskWidget:
                 else "• Hữu ích nhất với ảnh PNG nền trong suốt (hoa văn, sticker): đặt nhanh hình sang Cột trái, Cột phải, Canh trên/dưới hoặc thu gọn ở Góc phải dưới.\n\n"
                 "• Với ảnh nền chụp kín khung thông thường: chỉ chỉnh điểm neo mép ban đầu; bạn có thể kéo trực tiếp trên khung ảnh và bấm −/+ Zoom để căn tự do."
             )
-            make_info_button(
+            _make_crisp_info_button(
                 top_row,
                 title=info_title,
                 message=info_msg,
@@ -2864,7 +5595,7 @@ class ESLDeskWidget:
                 palette=p,
                 parent_bg=p.card,
             ).pack(side="left", padx=(14, 0))
-            make_info_button(
+            _make_crisp_info_button(
                 top_row,
                 title="Header Logo" if is_en else "Logo trên thanh tiêu đề",
                 message=(
@@ -3116,8 +5847,13 @@ class ESLDeskWidget:
                 if mk == "custom" and fp and os.path.exists(fp):
                     try:
                         if bg_frame_state["src_path"] != fp or bg_frame_state["src_img"] is None:
-                            with Image.open(fp) as _raw_src:
-                                bg_frame_state["src_img"] = ImageOps.exif_transpose(_raw_src).convert("RGBA")
+                            old_src = bg_frame_state.get("src_img")
+                            if old_src is not None:
+                                try:
+                                    old_src.close()
+                                except Exception:
+                                    pass
+                            bg_frame_state["src_img"] = _load_preview_rgba(fp, max_dim=1280)
                             bg_frame_state["src_path"] = fp
                         src_rgba = bg_frame_state["src_img"]
                         pos_k = pos_rev.get(var_pos.get(), "cover")
@@ -3178,9 +5914,11 @@ class ESLDeskWidget:
             fp = var_path.get().strip()
             if fp and os.path.exists(fp):
                 try:
-                    im = Image.open(fp).convert("RGBA")
-                    im = ImageOps.contain(im, (34, 34), Image.Resampling.LANCZOS)
-                    ph = ImageTk.PhotoImage(im, master=win)
+                    im = _load_preview_rgba(fp, max_dim=128)
+                    im_fit = ImageOps.contain(im, (34, 34), Image.Resampling.LANCZOS)
+                    im.close()
+                    ph = ImageTk.PhotoImage(im_fit, master=win)
+                    im_fit.close()
                     prev_lbl._img_ref = ph  # type: ignore[attr-defined]
                     prev_lbl.configure(image=ph, bg=p.card)
                     return
@@ -3249,7 +5987,8 @@ class ESLDeskWidget:
                     dst_name = f"custom_bg_{stamp}.png" if is_bg else f"custom_logo_{stamp}.png"
                     dst_path = os.path.join(BASE_DIR, dst_name)
                     os.makedirs(BASE_DIR, exist_ok=True)
-                    Image.open(chosen_p).convert("RGBA").save(dst_path, format="PNG")
+                    with Image.open(chosen_p) as _src_copy:
+                        _src_copy.convert("RGBA").save(dst_path, format="PNG")
                     parent_d = os.path.dirname(chosen_p)
                     if parent_d and os.path.isdir(parent_d):
                         self.cfg["last_media_dir"] = parent_d
@@ -3300,7 +6039,7 @@ class ESLDeskWidget:
                         self._preview_logo_pos = chosen_pos
                     if self._settings_logo_sync is not None:
                         self._settings_logo_sync(chosen_mode, logo_pos=chosen_pos)
-                save_config(self.cfg)
+                self._update_config(persist=True)
                 win.destroy()
                 self._redraw_from_state()
             except Exception as exc:
@@ -3336,6 +6075,28 @@ class ESLDeskWidget:
             height=32,
             font=("Segoe UI", 10, "bold"),
         ).pack(side="right")
+
+        win._bg_frame_state = bg_frame_state  # type: ignore[attr-defined]
+
+        def _cleanup_picker(e: tk.Event) -> None:
+            if e.widget is not win:
+                return
+            src_cur = bg_frame_state.get("src_img")
+            bg_frame_state["src_img"] = None
+            bg_frame_state["src_path"] = ""
+            if src_cur is not None:
+                try:
+                    src_cur.close()
+                except Exception:
+                    pass
+            if crop_canvas is not None and hasattr(crop_canvas, "_prev_ph"):
+                crop_canvas._prev_ph = None  # type: ignore[attr-defined]
+            if prev_lbl is not None and hasattr(prev_lbl, "_img_ref"):
+                prev_lbl._img_ref = None  # type: ignore[attr-defined]
+            if hasattr(win, "_bg_frame_state"):
+                win._bg_frame_state = None  # type: ignore[attr-defined]
+
+        win.bind("<Destroy>", _cleanup_picker, add="+")
         self._reveal_popup_window(win)
 
     def _choose_widget_bg(self) -> None:
@@ -3346,8 +6107,7 @@ class ESLDeskWidget:
 
     def _toggle_autostart(self) -> None:
         val = bool(self.var_autostart.get())
-        self.cfg["auto_start"] = val
-        save_config(self.cfg)
+        self._update_config(lambda c: c.__setitem__("auto_start", val), persist=True)
         set_autostart(val, _active_icon_path(self.cfg))
 
     def _change_icon(self) -> None:
@@ -3364,8 +6124,8 @@ class ESLDeskWidget:
         try:
             os.makedirs(BASE_DIR, exist_ok=True)
             _convert_image_to_ico(path, dst_ico)
-            self.cfg["icon_path"] = dst_ico
-            save_config(self.cfg)
+            _destroy_cached_hicons()
+            self._update_config(lambda c: c.__setitem__("icon_path", dst_ico), persist=True)
             _set_window_icon(self.root, dst_ico)
             if self._settings_win is not None and self._settings_win.winfo_exists():
                 _set_window_icon(self._settings_win, dst_ico)
@@ -3385,7 +6145,7 @@ class ESLDeskWidget:
 
         def _worker() -> None:
             res = check_for_update(repo=repo, current_version=APP_VERSION)
-            self.root.after(0, lambda: self._handle_update_result(res, silent=silent))
+            self._after(0, lambda: self._handle_update_result(res, silent=silent))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3442,15 +6202,31 @@ class ESLDeskWidget:
             )
 
     def trigger_refresh(self, force_weather: bool = False) -> None:
+        if self._closing or self._exiting:
+            return
         threading.Thread(target=self._refresh_worker, args=(force_weather,), daemon=True).start()
 
     def _refresh_worker(self, force_weather: bool) -> None:
+        if self._closing or self._exiting:
+            return
         if not self._refresh_lock.acquire(blocking=False):
             return
         try:
-            cfg = self.cfg
-            w_cfg = cfg["weather"]
+            cfg_snap = self._snapshot_config()
+            cfg_gen = self._get_config_gen()
+            w_cfg = dict(cfg_snap.get("weather") or {})
+            use_waqi = bool(w_cfg.get("use_waqi", False))
+            waqi_tok = str(getattr(self, "_waqi_token", "") or "") if use_waqi else ""
+            req_gen = self.weather_client.next_request_gen()
+            is_stale = lambda: (
+                self._closing
+                or self._exiting
+                or self._get_config_gen() != cfg_gen
+                or self.weather_client.is_gen_stale(req_gen)
+            )
             city, lat, lon = self.weather_client.resolve_location(w_cfg, force=force_weather)
+            if is_stale():
+                return
             set_sun_location(lat, lon)
             weather = self.weather_client.get_weather(
                 city=city,
@@ -3458,46 +6234,56 @@ class ESLDeskWidget:
                 longitude=lon,
                 cache_minutes=int(w_cfg.get("cache_minutes", 5)),
                 force=force_weather,
+                use_waqi=use_waqi,
+                waqi_token=waqi_tok,
+                is_stale_fn=is_stale,
+                request_gen=req_gen,
             )
+            if is_stale() or getattr(weather, "error", None) == "stale":
+                return
 
-            cfg_dirty = False
             if w_cfg.get("auto_location", True):
-                if (
-                    w_cfg.get("city") != city
-                    or round(float(w_cfg.get("latitude", 0)), 4) != round(lat, 4)
-                    or round(float(w_cfg.get("longitude", 0)), 4) != round(lon, 4)
-                ):
-                    w_cfg["city"] = city
-                    w_cfg["latitude"] = round(lat, 4)
-                    w_cfg["longitude"] = round(lon, 4)
-                    cfg_dirty = True
-
                 det_tz = weather.timezone or self.weather_client.get_detected_timezone()
-                if det_tz and tz.gettz(det_tz) is not None and cfg.get("timezone") != det_tz:
-                    cfg["timezone"] = det_tz
-                    cfg_dirty = True
+                new_lat = round(float(lat), 4)
+                new_lon = round(float(lon), 4)
 
-            if cfg_dirty:
-                save_config(cfg)
+                def _apply_auto_loc(c: dict) -> bool:
+                    dirty = False
+                    wc = c.setdefault("weather", {})
+                    if (
+                        wc.get("city") != city
+                        or round(float(wc.get("latitude", 0)), 4) != new_lat
+                        or round(float(wc.get("longitude", 0)), 4) != new_lon
+                    ):
+                        wc["city"] = city
+                        wc["latitude"] = new_lat
+                        wc["longitude"] = new_lon
+                        dirty = True
+                    if det_tz and tz.gettz(det_tz) is not None and c.get("timezone") != det_tz:
+                        c["timezone"] = det_tz
+                        dirty = True
+                    return dirty
 
-            effective_tz = str(cfg.get("timezone", "Asia/Ho_Chi_Minh"))
-            now = datetime.now(_get_tz(effective_tz))
-            cal = self.calendar_client.fetch(
-                list(cfg.get("calendars", [])),
-                tz_name=effective_tz,
-                view_year=self.view_year,
-                view_month=self.view_month,
-                local_events=list(cfg.get("local_events", [])),
-                local_label="Personal" if self._lang() == "en" else "Nhắc riêng",
-            )
-            stats = self.sys_monitor.read(sample_interval=None, include_cpu_temp=True)
+                with self._config_lock:
+                    loc_changed = _apply_auto_loc(self.cfg)
+                    if loc_changed:
+                        cfg_snap = copy.deepcopy(self.cfg)
+                if loc_changed:
+                    save_config(cfg_snap)
 
-            def _update_ui() -> None:
-                self._last_cal = cal
+            effective_tz = str(cfg_snap.get("timezone", "Asia/Ho_Chi_Minh"))
+            now_wx = datetime.now(_get_tz(effective_tz))
+            latest_stats = self.sys_monitor.latest() or self.sys_monitor.read(include_cpu_temp=False, record_history=False)
+
+            # Display ready weather immediately without waiting for calendar fetch
+            def _update_weather_ui() -> None:
+                if is_stale():
+                    return
                 self._last_weather = weather
-                self._last_stats = stats
-                self._redraw_from_state(now=now)
-                self._check_due_reminders()
+                if latest_stats is not None:
+                    self._last_stats = latest_stats
+                if self._last_cal is not None:
+                    self._maybe_redraw_for_tick(now=now_wx)
                 if (
                     self._detail_win is not None
                     and self._detail_win.winfo_exists()
@@ -3507,40 +6293,87 @@ class ESLDeskWidget:
                 ):
                     ref_fn = getattr(self._detail_win, "_refresh_live_fn", None)
                     target_d = self._detail_key[1]
-                    fc_match = next((d for d in weather.weekly if d.date_obj == target_d), None)
+                    fc_match = self._find_weather_day(weather, target_d)
                     if callable(ref_fn) and fc_match is not None:
                         ref_fn(fc_match)
 
-            self.root.after(0, _update_ui)
+            self._after(0, _update_weather_ui)
+
+            local_col = normalize_color_hex(cfg_snap.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
+            cal = self.calendar_client.fetch(
+                copy.deepcopy(list(cfg_snap.get("calendars", []))),
+                tz_name=effective_tz,
+                view_year=self.view_year,
+                view_month=self.view_month,
+                local_events=copy.deepcopy(list(cfg_snap.get("local_events", []))),
+                local_label="Personal" if self._lang() == "en" else "Nhắc riêng",
+                local_color=local_col,
+            )
+            if self._closing or self._exiting or self._get_config_gen() != cfg_gen:
+                return
+            now_cal = datetime.now(_get_tz(effective_tz))
+
+            def _update_cal_ui() -> None:
+                if self._closing or self._exiting or self._get_config_gen() != cfg_gen:
+                    return
+                self._last_cal = cal
+                self._last_weather = weather
+                cur_stats = self.sys_monitor.latest()
+                if cur_stats is not None:
+                    self._last_stats = cur_stats
+                self._maybe_redraw_for_tick(now=now_cal)
+                self._check_due_reminders()
+
+            self._after(0, _update_cal_ui)
         finally:
             self._refresh_lock.release()
 
     def _schedule_next_refresh(self) -> None:
         interval_ms = max(15, int(self.cfg.get("refresh_seconds", 60))) * 1000
-        self.root.after(interval_ms, self._on_timer)
+        self._after(interval_ms, self._on_timer)
 
     def _on_timer(self) -> None:
+        if self._closing or self._exiting:
+            return
         self.trigger_refresh(force_weather=False)
         self._schedule_next_refresh()
 
     def _schedule_sys_refresh(self) -> None:
         interval_ms = max(1000, int(round(float(self.cfg.get("sys_refresh_seconds", 2.0)) * 1000)))
-        self.root.after(interval_ms, self._on_sys_timer)
+        self._after(interval_ms, self._on_sys_timer)
 
     def _on_sys_timer(self) -> None:
-        threading.Thread(target=self._sys_worker, daemon=True).start()
+        if self._closing or self._exiting:
+            return
+        if self._is_visible:
+            threading.Thread(target=self._sys_worker, daemon=True).start()
+        else:
+            self._sys_paused_while_hidden = True
         self._schedule_sys_refresh()
 
     def _sys_worker(self) -> None:
-        if self._sys_cache is None or not self._sys_lock.acquire(blocking=False):
+        """Single periodic system sampler updating stats, network delta, and 60s history."""
+        if self._closing or self._exiting or not self._is_visible:
+            return
+        if not self._sys_lock.acquire(blocking=False):
             return
         try:
-            stats = self.sys_monitor.read(sample_interval=None, include_cpu_temp=True)
+            stats = self.sys_monitor.sample_periodic(include_cpu_temp=True)
             sig = self._stats_sig(stats)
             if sig == self._last_sys_sig:
+                self._last_stats = stats
+                return
+            if self._sys_cache is None:
+                self._last_stats = stats
+                self._last_sys_sig = sig
                 return
 
             def _patch_ui() -> None:
+                if self._closing or self._exiting:
+                    return
+                if not self._is_visible:
+                    self._needs_redraw_on_show = True
+                    return
                 if self._sys_cache is None:
                     return
                 self._last_stats = stats
@@ -3555,19 +6388,41 @@ class ESLDeskWidget:
                 self.last_screen = screen
                 self._apply_image(img)
 
-            self.root.after(0, _patch_ui)
+            self._after(0, _patch_ui)
         except Exception:
             pass
         finally:
             self._sys_lock.release()
 
+    def _check_stop_sentinel(self) -> bool:
+        try:
+            sp = _pid_stop_sentinel_path(os.getpid())
+            if os.path.exists(sp):
+                try:
+                    os.remove(sp)
+                except Exception:
+                    pass
+                self.quit()
+                return True
+        except Exception:
+            pass
+        return False
+
     def _schedule_reminder_check(self) -> None:
-        if not self._exiting:
-            self.root.after(15_000, self._on_reminder_timer)
+        if not (self._closing or self._exiting):
+            self._after(15_000, self._on_reminder_timer)
 
     def _on_reminder_timer(self) -> None:
-        if self._exiting:
+        if self._closing or self._exiting:
             return
+        if self._check_stop_sentinel():
+            return
+        try:
+            now_cur = self._active_now()
+            if self._last_rendered_date is not None and now_cur.date() != self._last_rendered_date:
+                self._maybe_redraw_for_tick(now=now_cur)
+        except Exception:
+            pass
         self._check_due_reminders()
         self._schedule_reminder_check()
 
@@ -3579,31 +6434,12 @@ class ESLDeskWidget:
             if IS_WINDOWS:
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
                 return
-            if IS_MACOS:
-                glass = "/System/Library/Sounds/Glass.aiff"
-                if os.path.exists(glass):
-                    subprocess.Popen(["afplay", glass], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    return
             self.root.bell()
         except Exception:
             try:
                 self.root.bell()
             except Exception:
                 pass
-
-    def _send_os_banner(self, title: str, message: str) -> None:
-        if not IS_MACOS:
-            return
-        try:
-            safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-            safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
-            subprocess.Popen(
-                ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
 
     def _close_reminder_popup(self) -> None:
         if self._reminder_win is not None and self._reminder_win.winfo_exists():
@@ -3643,23 +6479,23 @@ class ESLDeskWidget:
 
         # 1) Custom personal / local reminders (any date, yearly/custom RRULE, all-day or timed)
         local_events = list(self.cfg.get("local_events", []))
+        local_col = normalize_color_hex(self.cfg.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
         due_local = find_due_local_reminders(
             local_events,
             now=now,
             tz_name=tz_name,
             notified_keys=self._notified_reminders,
+            local_color=local_col,
         )
         if due_local:
             occ_key, ev, mins_left = due_local[0]
             self._notified_reminders.add(occ_key)
-            is_en = self._lang() == "en"
-            banner_hdr = self._format_reminder_countdown(ev, mins_left, now, is_en)
             self._play_reminder_sound()
-            self._send_os_banner(f"desk-widget · {banner_hdr}", f"{format_event_time(ev, self._lang(), with_range=True)} — {ev.title}")
             self._open_reminder_popup(occ_key, ev, mins_left)
             return
 
-        # 2) Global reminder for Google Calendar (.ics) timed events today
+        # 2) Global reminder for external (.ics) timed events today
+        # Strictly exclude local-source events so disabled/already-notified local events never double-fire.
         rem_cfg = self.cfg.get("reminder") if isinstance(self.cfg.get("reminder"), dict) else {}
         if not bool((rem_cfg or {}).get("enabled", True)):
             return
@@ -3670,8 +6506,13 @@ class ESLDeskWidget:
         except Exception:
             lead_mins = 15
 
+        external_today = [
+            ev
+            for ev in self._last_cal.events_today
+            if getattr(ev, "source_kind", "ics") != "local" and getattr(ev, "source_id", "") != LOCAL_CALENDAR_ID
+        ]
         due_items = find_due_reminders(
-            self._last_cal.events_today,
+            external_today,
             now=now,
             minutes_before=lead_mins,
             notified_keys=self._notified_reminders,
@@ -3680,10 +6521,7 @@ class ESLDeskWidget:
             return
         occ_key, ev, mins_left = due_items[0]
         self._notified_reminders.add(occ_key)
-        is_en = self._lang() == "en"
-        banner_hdr = self._format_reminder_countdown(ev, mins_left, now, is_en)
         self._play_reminder_sound()
-        self._send_os_banner(f"desk-widget · {banner_hdr}", f"{ev.time_range_label} — {ev.title}")
         self._open_reminder_popup(occ_key, ev, mins_left)
 
     def _open_reminder_popup(self, occ_key: str, ev: CalendarEvent, mins_left: int) -> None:
@@ -3816,7 +6654,7 @@ class ESLDeskWidget:
         pop_w = min(max(390, win.winfo_reqwidth() + 4), sw - 24)
         pop_h = min(max(210, win.winfo_reqheight() + 4), sh - 80)
         px = max(12, sw - pop_w - 18)
-        py = max(40 if IS_MACOS else 12, sh - pop_h - (84 if IS_MACOS else 62))
+        py = max(12, sh - pop_h - 62)
         win.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
 
         self._reveal_popup_window(win)
@@ -3825,8 +6663,25 @@ class ESLDeskWidget:
         tz_name = str(self.cfg.get("timezone", "Asia/Ho_Chi_Minh"))
         local_events = list(self.cfg.get("local_events", []))
         local_label = "Personal" if self._lang() == "en" else "Nhắc riêng"
-        local_ics = local_events_to_ics(local_events, tz_name=tz_name)
-        self.calendar_client._local_payload = (local_label, local_ics) if local_ics else None
+        local_col = normalize_color_hex(self.cfg.get("local_calendar_color"), DEFAULT_CALENDAR_COLORS[0])
+        local_ics = local_events_to_ics(
+            local_events,
+            tz_name=tz_name,
+            source_id=LOCAL_CALENDAR_ID,
+            source_color=local_col,
+        )
+        self.calendar_client._local_color = local_col
+        self.calendar_client._local_payload = (
+            {
+                "name": local_label,
+                "text": local_ics,
+                "source_id": LOCAL_CALENDAR_ID,
+                "source_color": local_col,
+                "source_kind": "local",
+            }
+            if local_ics
+            else None
+        )
         self._last_cal = self.calendar_client.render_month_from_cache(tz_name, self.view_year, self.view_month)
         self._redraw_from_state()
         if (
@@ -3850,7 +6705,9 @@ class ESLDeskWidget:
         self._reminders_win = win
         win.title("Reminders & Custom Events" if is_en else "Nhắc lịch & Sự kiện cá nhân")
         win.configure(bg=p.shell)
-        win.resizable(False, False)
+        win.resizable(True, True)
+        win.minsize(420, 320)
+        attach_popup_resize(win, min_w=420, min_h=320, border_bg=p.shell)
         _set_window_icon(win, _active_icon_path(self.cfg))
         apply_modern_ttk_style(win, p)
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -3989,8 +6846,7 @@ class ESLDeskWidget:
             if idx is None or not (0 <= idx < len(items)):
                 return
             items[idx]["enabled"] = not bool(items[idx].get("enabled", True))
-            self.cfg["local_events"] = items
-            save_config(self.cfg)
+            self._update_config(lambda c, it=items: c.__setitem__("local_events", it), persist=True)
             self._reload_local_calendar_now()
             _refresh_list()
 
@@ -4000,8 +6856,7 @@ class ESLDeskWidget:
             if idx is None or not (0 <= idx < len(items)):
                 return
             items.pop(idx)
-            self.cfg["local_events"] = items
-            save_config(self.cfg)
+            self._update_config(lambda c, it=items: c.__setitem__("local_events", it), persist=True)
             self._reload_local_calendar_now()
             _refresh_list()
 
@@ -4441,7 +7296,7 @@ class ESLDeskWidget:
             radius=8,
             font=("Segoe UI", 9, "bold"),
         ).pack(side="left")
-        make_info_button(
+        _make_crisp_info_button(
             loc_row,
             title="Event Location & Maps" if is_en else "Vị trí & Google Maps",
             message=(
@@ -4761,8 +7616,7 @@ class ESLDeskWidget:
                 updated[existing_idx] = ev_dict
             else:
                 updated.append(ev_dict)
-            self.cfg["local_events"] = updated
-            save_config(self.cfg)
+            self._update_config(lambda c, up=updated: c.__setitem__("local_events", up), persist=True)
             self._notified_reminders = {k for k in self._notified_reminders if ev_dict["id"] not in k}
             win.destroy()
             self._reload_local_calendar_now()
@@ -4790,7 +7644,7 @@ class ESLDeskWidget:
 
         d_src = draft or {}
         style_labels = {
-            "macos": "macOS (Apple)",
+            "aqua": "Aqua Splash",
             "pixel": "Pixel (Material 3)",
             "xiaomi": "Xiaomi HyperOS",
             "botanical": "Ocean Calm",
@@ -4798,7 +7652,7 @@ class ESLDeskWidget:
             "sans": "Sans (E-Ink)",
         }
         style_swatches = {
-            "macos": ("#FF3B30", "#007AFF", "#28C840"),
+            "aqua": ("#85CED1", "#147D86", "#0D191C"),
             "pixel": ("#6B5B95", "#D7F0E0", "#FDE5D7"),
             "xiaomi": ("#FF6900", "#1498D5", "#1F2430"),
             "botanical": ("#2B6E90", "#D8EAF4", "#5AA5CC"),
@@ -4806,7 +7660,7 @@ class ESLDeskWidget:
             "sans": ("#1A1A1A", "#E8E8E4", "#C82829"),
         }
         style_sub_labels = {
-            "macos": ("Apple Clean", "Gọn gàng kiểu Mac"),
+            "aqua": ("Aqua Splash", "Aqua Splash"),
             "pixel": ("Pastel Bento", "Bento đa sắc nhẹ"),
             "xiaomi": ("Hyper Glass", "Sắc nét HyperOS"),
             "botanical": ("Mist Blue", "Xanh dương dịu mắt"),
@@ -4824,7 +7678,7 @@ class ESLDeskWidget:
             t_init = "auto"
 
         active_tab_key = str(d_src.get("active_tab", "appearance"))
-        if active_tab_key not in ("appearance", "personalize", "calendars", "system", "about"):
+        if active_tab_key not in ("appearance", "personalize", "calendars", "weather", "system", "about"):
             active_tab_key = "appearance"
 
         p = self._dialog_palette(style_override=s_init, theme_override=t_init)
@@ -4835,7 +7689,9 @@ class ESLDeskWidget:
         self._settings_win = win
         win.title(f"Desk Widget Settings (v{APP_VERSION})" if is_en else f"Cài đặt Desk Widget (v{APP_VERSION})")
         win.configure(bg=p.shell)
-        win.resizable(False, False)
+        win.resizable(True, True)
+        win.minsize(560, 480)
+        attach_popup_resize(win, min_w=560, min_h=480, border_bg=p.shell)
         _set_window_icon(win, _active_icon_path(self.cfg))
         apply_modern_ttk_style(win, p)
 
@@ -4845,17 +7701,6 @@ class ESLDeskWidget:
         # Header Bar
         style_hdr = tk.Frame(outer, bg=p.shell)
         style_hdr.pack(fill="x", pady=(0, 12))
-        dots_f = tk.Frame(style_hdr, bg=p.shell)
-        dots_f._skip_retheme = True  # type: ignore[attr-defined]
-        dot_lbls: list[tk.Label] = []
-        for dc in ("#FF5F57", "#FEBC2E", "#28C840"):
-            d_img = make_rounded_rect_photo(dots_f, 11, 11, 5, dc)
-            dl = tk.Label(dots_f, image=d_img, bg=p.shell, bd=0, highlightthickness=0)
-            dl._pill_refs = (d_img,)  # type: ignore[attr-defined]
-            dl.pack(side="left", padx=2)
-            dot_lbls.append(dl)
-        if p.style == "macos":
-            dots_f.pack(side="left", padx=(2, 10))
         lbl_hdr_title = tk.Label(
             style_hdr,
             text=("Settings" if is_en else "Cài đặt") + f" · {style_labels[s_init]}",
@@ -4918,6 +7763,29 @@ class ESLDeskWidget:
         var_lang_set = tk.StringVar(value=lang_labels.get(str(d_src.get("language", self._lang())), "Tiếng Việt"))
         var_autostart_set = tk.BooleanVar(value=bool(d_src.get("auto_start", is_autostart_enabled())))
         var_topmost_set = tk.BooleanVar(value=bool(d_src.get("always_on_top", self.cfg.get("always_on_top", False))))
+        var_lock_set = tk.BooleanVar(value=self._is_position_locked())
+        var_snap_set = tk.BooleanVar(value=bool(d_src.get("edge_snap", self.cfg.get("edge_snap", True))))
+        var_local_color = tk.StringVar(
+            value=normalize_color_hex(
+                d_src.get("local_calendar_color", self.cfg.get("local_calendar_color")),
+                DEFAULT_CALENDAR_COLORS[0],
+            )
+        )
+        _lock_sync_guard = [False]
+
+        def _on_lock_var_sync(locked: bool) -> None:
+            _lock_sync_guard[0] = True
+            try:
+                var_lock_set.set(bool(locked))
+            finally:
+                _lock_sync_guard[0] = False
+
+        self._settings_lock_sync = _on_lock_var_sync
+        win.bind(
+            "<Destroy>",
+            lambda e: setattr(self, "_settings_lock_sync", None) if e.widget is win else None,
+            add="+",
+        )
 
         raw_logo_mode = str(d_src.get("logo_mode", self.cfg.get("logo_mode", "widget_bg"))).lower()
         if raw_logo_mode == "wallpaper":
@@ -4959,6 +7827,8 @@ class ESLDeskWidget:
         var_city = tk.StringVar(value=str(d_src.get("city", w_cfg.get("city", "Hà Nội"))))
         var_lat = tk.StringVar(value=str(d_src.get("latitude", w_cfg.get("latitude", 21.0184))))
         var_lon = tk.StringVar(value=str(d_src.get("longitude", w_cfg.get("longitude", 105.8461))))
+        var_use_waqi = tk.BooleanVar(value=bool(d_src.get("use_waqi", w_cfg.get("use_waqi", False))))
+        var_waqi_token = tk.StringVar(value=str(getattr(self, "_waqi_token", "") or ""))
         var_tz = tk.StringVar(value=str(d_src.get("timezone", self.cfg.get("timezone", "Asia/Ho_Chi_Minh"))))
         tz_labels: dict[str, str] = {iana: lbl for iana, lbl in WORLD_TIMEZONES}
         cur_tz_id = var_tz.get().strip() or "Asia/Ho_Chi_Minh"
@@ -5037,7 +7907,7 @@ class ESLDeskWidget:
                 var_bg_mode.set(bg_mode_labels[bg_mode])
 
         self._settings_logo_sync = _sync_media_fields
-        win.bind("<Destroy>", lambda e: setattr(self, "_settings_logo_sync", None) if e.widget is win else None)
+        win.bind("<Destroy>", lambda e: setattr(self, "_settings_logo_sync", None) if e.widget is win else None, add="+")
 
         def _sync_live_widget_preview(_e=None) -> None:
             self._preview_style = style_rev.get(var_style_set.get(), s_init)
@@ -5090,27 +7960,25 @@ class ESLDeskWidget:
             if new_p != old_p:
                 retheme_dialog_tree(win, old_p, new_p)
                 cur_p[0] = new_p
-                dots_f.configure(bg=new_p.shell)
-                for dl in dot_lbls:
-                    dl.configure(bg=new_p.shell)
-                if new_p.style == "macos":
-                    if not dots_f.winfo_manager():
-                        dots_f.pack(side="left", padx=(2, 10), before=lbl_hdr_title)
-                else:
-                    dots_f.pack_forget()
                 sidebar.configure(bg=new_p.shell)
+                nav_colors_changed = (
+                    new_p.shell != old_p.shell
+                    or new_p.field != old_p.field
+                    or new_p.accent != old_p.accent
+                )
                 for ni in nav_items.values():
                     cv = ni["canvas"]
-                    nw_i = int(cv.cget("width"))
-                    nh_i = int(cv.cget("height"))
-                    n_idle = make_rounded_rect_photo(sidebar, nw_i, nh_i, 10, new_p.shell)
-                    n_hover = make_rounded_rect_photo(sidebar, nw_i, nh_i, 10, new_p.field)
-                    n_act = make_rounded_rect_photo(sidebar, nw_i, nh_i, 10, new_p.accent)
-                    cv._nav_refs = (n_idle, n_hover, n_act)  # type: ignore[attr-defined]
                     cv.configure(bg=new_p.shell)
-                    ni["img_idle"] = n_idle
-                    ni["img_hover"] = n_hover
-                    ni["img_active"] = n_act
+                    if nav_colors_changed:
+                        nw_i = int(cv.cget("width"))
+                        nh_i = int(cv.cget("height"))
+                        n_idle = make_rounded_rect_photo(sidebar, nw_i, nh_i, 10, new_p.shell)
+                        n_hover = make_rounded_rect_photo(sidebar, nw_i, nh_i, 10, new_p.field)
+                        n_act = make_rounded_rect_photo(sidebar, nw_i, nh_i, 10, new_p.accent)
+                        cv._nav_refs = (n_idle, n_hover, n_act)  # type: ignore[attr-defined]
+                        ni["img_idle"] = n_idle
+                        ni["img_hover"] = n_hover
+                        ni["img_active"] = n_act
                 _select_tab(active_tab_key)
             _refresh_appearance_badges()
             _sync_live_widget_preview()
@@ -5126,16 +7994,18 @@ class ESLDeskWidget:
         win.bind("<Escape>", _cancel_settings)
         win.protocol("WM_DELETE_WINDOW", _cancel_settings)
 
-        # ── Tab Pages & Sidebar Navigation ───────────────────────────────────────
+        # ── Tab Pages & Sidebar Navigation (6 Tabs) ──────────────────────────────
         tab_specs = (
             ("appearance", "Appearance" if is_en else "Giao diện"),
-            ("personalize", "Title, Logo & Bg" if is_en else "Tiêu đề, Logo & Nền"),
-            ("calendars", "Calendars" if is_en else "Lịch & Nhắc nhở"),
-            ("system", "Weather & System" if is_en else "Thời tiết & Hệ thống"),
+            ("personalize", "Title, Logo & Background" if is_en else "Tiêu đề, Logo & Nền"),
+            ("calendars", "Calendars & Reminders" if is_en else "Lịch & Nhắc nhở"),
+            ("weather", "Weather & Timezone" if is_en else "Thời tiết & Múi giờ"),
+            ("system", "System & Window" if is_en else "Hệ thống & Cửa sổ"),
             ("about", "About" if is_en else "Giới thiệu"),
         )
         tab_pages: dict[str, tk.Frame] = {}
         nav_items: dict[str, dict] = {}
+        copy_mail_after_id: list[str | None] = [None]
 
         for key, _lbl in tab_specs:
             pg = tk.Frame(content_card, bg=p.card, padx=18, pady=15)
@@ -5318,18 +8188,18 @@ class ESLDeskWidget:
             height=32,
             command=lambda _v: _live_switch_palette(),
         ).pack(side="left")
-        make_info_button(
+        _make_crisp_info_button(
             theme_cell,
             title="Light/Dark mode" if is_en else "Chế độ sáng/tối",
             message=(
                 "• auto: follows sunrise and sunset at the widget's location (the same location & timezone used for weather). "
                 "Light after sunrise, dark after sunset — it shifts automatically with the seasons.\n\n"
-                "• system: follows the Windows/macOS light/dark setting.\n\n"
+                "• system: follows the Windows light/dark setting.\n\n"
                 "• light / dark: always light or always dark."
                 if is_en
                 else "• auto: theo giờ mặt trời mọc và lặn tại vị trí của widget (cùng vị trí & múi giờ dùng cho thời tiết). "
                 "Sáng sau khi mặt trời mọc, tối sau khi mặt trời lặn — tự thay đổi theo mùa.\n\n"
-                "• system: theo chế độ sáng/tối của Windows/macOS.\n\n"
+                "• system: theo chế độ sáng/tối của Windows.\n\n"
                 "• light / dark: luôn sáng hoặc luôn tối."
             ),
             palette=p,
@@ -5521,7 +8391,7 @@ class ESLDeskWidget:
             fg=p.accent,
             font=("Segoe UI", 10, "bold"),
         ).pack(side="left")
-        make_info_button(
+        _make_crisp_info_button(
             hdr_cal,
             title="How to get an .ics link" if is_en else "Cách lấy link lịch (.ics)",
             message=(
@@ -5555,14 +8425,17 @@ class ESLDeskWidget:
         tk.Label(col_hdr, text="On" if is_en else "Bật", width=3, bg=p.card, fg=p.subtle, font=("Segoe UI", 9), anchor="w").pack(
             side="left"
         )
-        tk.Label(col_hdr, text="Name" if is_en else "Tên lịch", width=15, bg=p.card, fg=p.subtle, font=("Segoe UI", 9), anchor="w").pack(
+        tk.Label(col_hdr, text="Color" if is_en else "Màu", width=4, bg=p.card, fg=p.subtle, font=("Segoe UI", 9), anchor="w").pack(
+            side="left", padx=(2, 2)
+        )
+        tk.Label(col_hdr, text="Name" if is_en else "Tên lịch", width=14, bg=p.card, fg=p.subtle, font=("Segoe UI", 9), anchor="w").pack(
             side="left", padx=(4, 4)
         )
         tk.Label(col_hdr, text="Calendar URL / .ics path" if is_en else "Link URL / .ics", bg=p.card, fg=p.subtle, font=("Segoe UI", 9), anchor="w").pack(
             side="left"
         )
 
-        cal_scroll_wrap = tk.Frame(pg_cal, bg=p.card, height=144)
+        cal_scroll_wrap = tk.Frame(pg_cal, bg=p.card, height=138)
         cal_scroll_wrap.pack(fill="x", pady=(0, 6))
         cal_scroll_wrap.pack_propagate(False)
         cal_canvas = tk.Canvas(cal_scroll_wrap, bg=p.card, highlightthickness=0, bd=0)
@@ -5580,19 +8453,46 @@ class ESLDeskWidget:
         cal_canvas.bind("<MouseWheel>", _on_cal_wheel)
         cal_list_frame.bind("<MouseWheel>", _on_cal_wheel)
 
-        def _add_cal_row(name_val: str = "", url_val: str = "", enabled_val: bool = True) -> None:
+        def _pick_hex_color(var_c: tk.StringVar, swatch_cv: tk.Canvas, title_txt: str) -> None:
+            cur_hex = normalize_color_hex(var_c.get(), DEFAULT_CALENDAR_COLORS[0])
+            res = colorchooser.askcolor(color=cur_hex, title=title_txt, parent=win)
+            if res and res[1]:
+                chosen = normalize_color_hex(res[1], cur_hex)
+                var_c.set(chosen)
+                swatch_cv.delete("all")
+                swatch_cv.create_oval(2, 2, 18, 18, fill=chosen, outline=p.border, width=1)
+
+        def _make_color_swatch(parent_w: tk.Misc, var_c: tk.StringVar, title_txt: str) -> tk.Canvas:
+            c_hex = normalize_color_hex(var_c.get(), DEFAULT_CALENDAR_COLORS[0])
+            cv = tk.Canvas(parent_w, width=20, height=20, bg=p.card, highlightthickness=0, bd=0, cursor="hand2")
+            cv.create_oval(2, 2, 18, 18, fill=c_hex, outline=p.border, width=1)
+            cv.bind("<Button-1>", lambda _e, vc=var_c, c_w=cv, tt=title_txt: _pick_hex_color(vc, c_w, tt))
+            return cv
+
+        def _add_cal_row(
+            name_val: str = "",
+            url_val: str = "",
+            enabled_val: bool = True,
+            cal_id: str = "",
+            color_val: str = "",
+        ) -> None:
             row_f = tk.Frame(cal_list_frame, bg=p.card)
             row_f.pack(fill="x", pady=3)
             row_f.bind("<MouseWheel>", _on_cal_wheel)
             v_en = tk.BooleanVar(value=enabled_val)
             v_name = tk.StringVar(value=name_val)
             v_url = tk.StringVar(value=url_val)
+            fallback_col = DEFAULT_CALENDAR_COLORS[len(cal_rows) % len(DEFAULT_CALENDAR_COLORS)]
+            v_color = tk.StringVar(value=normalize_color_hex(color_val, fallback_col))
+            stable_id = str(cal_id or "").strip()
 
-            make_modern_checkbox(row_f, text="", variable=v_en, palette=p, parent_bg=p.card).pack(side="left", padx=(0, 6))
+            make_modern_checkbox(row_f, text="", variable=v_en, palette=p, parent_bg=p.card).pack(side="left", padx=(0, 4))
+            sw_cv = _make_color_swatch(row_f, v_color, "Calendar color" if is_en else "Chọn màu lịch")
+            sw_cv.pack(side="left", padx=(0, 6))
             n_shell, _ = make_rounded_entry(
                 row_f,
                 v_name,
-                width_px=118,
+                width_px=112,
                 height=30,
                 radius=8,
                 fill=p.field,
@@ -5602,11 +8502,11 @@ class ESLDeskWidget:
                 ph_fg=p.subtle,
                 disabled_fg=p.subtle,
             )
-            n_shell.pack(side="left", padx=(0, 8))
+            n_shell.pack(side="left", padx=(0, 6))
             u_shell, _ = make_rounded_entry(
                 row_f,
                 v_url,
-                width_px=316,
+                width_px=284,
                 height=30,
                 radius=8,
                 fill=p.field,
@@ -5617,7 +8517,7 @@ class ESLDeskWidget:
                 disabled_fg=p.subtle,
                 font=("Consolas", 9),
             )
-            u_shell.pack(side="left", padx=(0, 8))
+            u_shell.pack(side="left", padx=(0, 6))
 
             def _remove() -> None:
                 cal_rows.remove(entry)
@@ -5636,7 +8536,14 @@ class ESLDeskWidget:
                 radius=8,
                 font=("Segoe UI", 9, "bold"),
             ).pack(side="left")
-            entry = {"frame": row_f, "enabled": v_en, "name": v_name, "url": v_url}
+            entry = {
+                "frame": row_f,
+                "id": stable_id,
+                "color": v_color,
+                "enabled": v_en,
+                "name": v_name,
+                "url": v_url,
+            }
             cal_rows.append(entry)
 
         existing_cals = d_src["calendars"] if "calendars" in d_src else self.cfg.get("calendars", [])
@@ -5646,9 +8553,27 @@ class ESLDeskWidget:
                     name_val=str(c.get("name") or ""),
                     url_val=str(c.get("url") or ""),
                     enabled_val=bool(c.get("enabled", True)),
+                    cal_id=str(c.get("id") or ""),
+                    color_val=str(c.get("color") or ""),
                 )
         else:
             _add_cal_row(name_val="Personal" if is_en else "Cá nhân", url_val="", enabled_val=True)
+
+        # Personal / Local reminders color picker row
+        local_col_row = tk.Frame(pg_cal, bg=p.card)
+        local_col_row.pack(fill="x", pady=(0, 4))
+        _make_color_swatch(
+            local_col_row,
+            var_local_color,
+            "Personal reminders color" if is_en else "Chọn màu Nhắc riêng",
+        ).pack(side="left", padx=(0, 6))
+        tk.Label(
+            local_col_row,
+            text=("Personal reminders color" if is_en else "Màu lịch Nhắc riêng"),
+            bg=p.card,
+            fg=p.muted,
+            font=("Segoe UI", 9),
+        ).pack(side="left")
 
         make_pill_button(
             hdr_cal,
@@ -5730,10 +8655,10 @@ class ESLDeskWidget:
         var_rem_enabled.trace_add("write", _sync_rem_state)
         _sync_rem_state()
 
-        # ── TAB 4: Weather & System ──────────────────────────────────────────────
-        pg_sys = tab_pages["system"]
+        # ── TAB 4: Weather & Timezone ────────────────────────────────────────────
+        pg_wx = tab_pages["weather"]
         tk.Label(
-            pg_sys,
+            pg_wx,
             text="Weather & Timezone (Open-Meteo)" if is_en else "Thời tiết & Múi giờ (Open-Meteo)",
             bg=p.card,
             fg=p.accent,
@@ -5741,7 +8666,7 @@ class ESLDeskWidget:
             anchor="w",
         ).pack(anchor="w", pady=(0, 8))
 
-        auto_loc_row = tk.Frame(pg_sys, bg=p.card)
+        auto_loc_row = tk.Frame(pg_wx, bg=p.card)
         auto_loc_row.pack(fill="x", pady=(0, 10))
         make_modern_checkbox(
             auto_loc_row,
@@ -5754,7 +8679,7 @@ class ESLDeskWidget:
             palette=p,
             parent_bg=p.card,
         ).pack(side="left")
-        make_info_button(
+        _make_crisp_info_button(
             auto_loc_row,
             title="IP Location & City Lookup" if is_en else "Định vị IP & Tìm tọa độ",
             message=(
@@ -5770,7 +8695,7 @@ class ESLDeskWidget:
             ok_text="Got it" if is_en else "Đã hiểu",
         ).pack(side="left", padx=(6, 0))
 
-        city_row = tk.Frame(pg_sys, bg=p.card)
+        city_row = tk.Frame(pg_wx, bg=p.card)
         city_row.pack(fill="x", pady=(0, 10))
         tk.Label(city_row, text="City:" if is_en else "Thành phố:", bg=p.card, fg=p.ink, font=("Segoe UI", 10)).pack(
             side="left"
@@ -5835,7 +8760,7 @@ class ESLDeskWidget:
         )
         btn_lookup.pack(side="left")
 
-        coord_row = tk.Frame(pg_sys, bg=p.card)
+        coord_row = tk.Frame(pg_wx, bg=p.card)
         coord_row.pack(fill="x", pady=(0, 8))
         tk.Label(coord_row, text="Lat:" if is_en else "Vĩ độ:", bg=p.card, fg=p.muted, font=("Segoe UI", 10)).pack(side="left")
         lat_shell, ent_lat = make_rounded_entry(
@@ -5868,8 +8793,8 @@ class ESLDeskWidget:
         )
         lon_shell.pack(side="left", padx=(8, 0))
 
-        tz_row = tk.Frame(pg_sys, bg=p.card)
-        tz_row.pack(fill="x", pady=(0, 12))
+        tz_row = tk.Frame(pg_wx, bg=p.card)
+        tz_row.pack(fill="x", pady=(0, 8))
         tk.Label(tz_row, text="Timezone:" if is_en else "Múi giờ:", bg=p.card, fg=p.muted, font=("Segoe UI", 10)).pack(side="left")
         cb_tz = make_pill_dropdown(
             tz_row,
@@ -5877,13 +8802,117 @@ class ESLDeskWidget:
             values=list(tz_labels.values()),
             palette=p,
             parent_bg=p.card,
-            width_px=340,
+            width_px=420,
             height=32,
             max_visible_items=10,
-            menu_width=340,
+            menu_width=420,
             command=lambda chosen_lbl: var_tz.set(tz_rev.get(chosen_lbl, var_tz.get())),
         )
         cb_tz.pack(side="left", padx=(8, 0))
+
+        # Optional WAQI station AQI token (masked, never stored plaintext in config.json)
+        waqi_hdr = tk.Frame(pg_wx, bg=p.card)
+        waqi_hdr.pack(fill="x", pady=(2, 4))
+        make_modern_checkbox(
+            waqi_hdr,
+            text="Use WAQI station AQI (optional)" if is_en else "Dùng trạm AQI WAQI (tùy chọn)",
+            variable=var_use_waqi,
+            palette=p,
+            parent_bg=p.card,
+        ).pack(side="left")
+        _storage_labels = {
+            "dpapi": ("Windows DPAPI (encrypted)" if is_en else "Windows DPAPI (đã mã hóa)"),
+            "session": ("Session memory only" if is_en else "Chỉ lưu trong phiên hiện tại"),
+            "none": ("Not saved" if is_en else "Chưa lưu"),
+        }
+        _make_crisp_info_button(
+            waqi_hdr,
+            title="WAQI Station Token" if is_en else "Token WAQI (tùy chọn)",
+            message=(
+                "• Default AQI source is Open-Meteo CAMS (no token needed).\n\n"
+                "• If you provide a WAQI token, it is sent only over HTTPS to api.waqi.info to read current station AQI. Pollutant series stay CAMS and are never mixed.\n\n"
+                "• Token is NEVER written in plaintext to config.json. Preferred storage: Windows DPAPI; if unavailable, kept in memory for this session only.\n\n"
+                f"• Current storage: {_storage_labels.get(str(getattr(self, '_waqi_storage', 'none')), 'none')}"
+                if is_en
+                else "• Mặc định dùng Open-Meteo CAMS (không cần token).\n\n"
+                "• Khi bật và nhập token WAQI, ứng dụng chỉ gửi qua HTTPS tới api.waqi.info để đọc AQI trạm hiện tại. Chuỗi chất ô nhiễm giữ nguyên CAMS, không trộn nguồn.\n\n"
+                "• Token KHÔNG bao giờ ghi rõ vào config.json. Ưu tiên kho bí mật Windows DPAPI; nếu chưa có thì chỉ lưu trong phiên chạy.\n\n"
+                f"• Lưu trữ hiện tại: {_storage_labels.get(str(getattr(self, '_waqi_storage', 'none')), 'none')}"
+            ),
+            palette=p,
+            parent_bg=p.card,
+            size=22,
+            ok_text="Got it" if is_en else "Đã hiểu",
+        ).pack(side="left", padx=(6, 0))
+
+        waqi_row = tk.Frame(pg_wx, bg=p.card)
+        waqi_row.pack(fill="x", pady=(0, 8))
+        tk.Label(waqi_row, text="WAQI token:", bg=p.card, fg=p.muted, font=("Segoe UI", 9)).pack(side="left")
+        waqi_shell, ent_waqi = make_rounded_entry(
+            waqi_row,
+            var_waqi_token,
+            width_px=250,
+            height=30,
+            radius=8,
+            fill=p.field,
+            parent_bg=p.card,
+            fg=p.ink,
+            insert_bg=p.accent,
+            ph_fg=p.subtle,
+            disabled_fg=p.subtle,
+            font=("Consolas", 9),
+        )
+        ent_waqi.configure(show="•")
+        waqi_shell.pack(side="left", padx=(8, 8))
+
+        lbl_waqi_store = tk.Label(
+            pg_wx,
+            text=(
+                f"Storage: {_storage_labels.get(str(getattr(self, '_waqi_storage', 'none')), 'none')}"
+                if is_en
+                else f"Lưu trữ: {_storage_labels.get(str(getattr(self, '_waqi_storage', 'none')), 'none')}"
+            ),
+            bg=p.card,
+            fg=p.subtle,
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+
+        def _clear_waqi_now() -> None:
+            clear_waqi_token()
+            self._waqi_token = ""
+            self._waqi_storage = "none"
+            var_waqi_token.set("")
+            lbl_waqi_store.configure(
+                text=(
+                    f"Storage: {_storage_labels['none']}"
+                    if is_en
+                    else f"Lưu trữ: {_storage_labels['none']}"
+                )
+            )
+            self._update_config(
+                lambda c: c.setdefault("weather", {}).__setitem__("use_waqi", False),
+                persist=True,
+                bump_gen=True,
+            )
+            var_use_waqi.set(False)
+            self.weather_client.invalidate_cache()
+            self.trigger_refresh(force_weather=True)
+
+        make_pill_button(
+            waqi_row,
+            "Clear token" if is_en else "Xóa token",
+            _clear_waqi_now,
+            bg=p.danger_bg,
+            fg=p.danger_fg,
+            hover_bg=p.danger_hover,
+            parent_bg=p.card,
+            pad_x=11,
+            height=28,
+            radius=8,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        lbl_waqi_store.pack(anchor="w", pady=(0, 6))
 
         def _sync_loc_state(*_args) -> None:
             disabled = bool(var_auto_loc.get())
@@ -5899,8 +8928,8 @@ class ESLDeskWidget:
         var_auto_loc.trace_add("write", _sync_loc_state)
         _sync_loc_state()
 
-        tk.Frame(pg_sys, bg=p.divider, height=1).pack(fill="x", pady=(2, 14))
-
+        # ── TAB 5: System & Window ───────────────────────────────────────────────
+        pg_sys = tab_pages["system"]
         tk.Label(
             pg_sys,
             text="System & Window" if is_en else "Hệ thống & Cửa sổ",
@@ -5908,14 +8937,11 @@ class ESLDeskWidget:
             fg=p.accent,
             font=("Segoe UI", 10, "bold"),
             anchor="w",
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 8))
 
         sys_chk_row = tk.Frame(pg_sys, bg=p.card)
-        sys_chk_row.pack(fill="x", pady=(0, 12))
-        if is_en:
-            autostart_set_lbl = "Auto-start on macOS login" if IS_MACOS else "Auto-start on Windows login"
-        else:
-            autostart_set_lbl = "Tự mở cùng macOS" if IS_MACOS else "Tự mở cùng Windows"
+        sys_chk_row.pack(fill="x", pady=(0, 6))
+        autostart_set_lbl = "Auto-start on Windows login" if is_en else "Tự mở cùng Windows"
         make_modern_checkbox(sys_chk_row, text=autostart_set_lbl, variable=var_autostart_set, palette=p, parent_bg=p.card).pack(
             side="left", padx=(0, 20)
         )
@@ -5926,6 +8952,45 @@ class ESLDeskWidget:
             palette=p,
             parent_bg=p.card,
         ).pack(side="left")
+
+        sys_chk_row2 = tk.Frame(pg_sys, bg=p.card)
+        sys_chk_row2.pack(fill="x", pady=(0, 4))
+
+        def _on_lock_chk_clicked() -> None:
+            if _lock_sync_guard[0]:
+                return
+            self._set_lock_position(bool(var_lock_set.get()), source="settings")
+
+        make_modern_checkbox(
+            sys_chk_row2,
+            text="Lock position (saves immediately)" if is_en else "Khóa vị trí (áp dụng & lưu ngay)",
+            variable=var_lock_set,
+            palette=p,
+            parent_bg=p.card,
+            command=_on_lock_chk_clicked,
+        ).pack(side="left", padx=(0, 18))
+        make_modern_checkbox(
+            sys_chk_row2,
+            text="Edge snap (16 px)" if is_en else "Bám cạnh (16 px)",
+            variable=var_snap_set,
+            palette=p,
+            parent_bg=p.card,
+        ).pack(side="left")
+
+        tk.Label(
+            pg_sys,
+            text=(
+                "Note: Lock position takes effect immediately; Cancel will not revert it. Edge snap applies on Save."
+                if is_en
+                else "Lưu ý: Khóa vị trí có hiệu lực ngay, bấm Hủy các chỉnh sửa khác không đảo khóa. Bám cạnh áp dụng khi bấm Lưu."
+            ),
+            bg=p.card,
+            fg=p.subtle,
+            font=("Segoe UI", 8),
+            anchor="w",
+            wraplength=540,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
 
         sys_btn_row = tk.Frame(pg_sys, bg=p.card)
         sys_btn_row.pack(fill="x")
@@ -5956,7 +9021,7 @@ class ESLDeskWidget:
             font=("Segoe UI", 9),
         ).pack(side="left")
 
-        # ── TAB 5: About & Author ────────────────────────────────────────────────
+        # ── TAB 6: About & Author ────────────────────────────────────────────────
         pg_about = tab_pages["about"]
         about_top = tk.Frame(pg_about, bg=p.card)
         about_top.pack(fill="x", pady=(0, 8))
@@ -5990,9 +9055,9 @@ class ESLDeskWidget:
         tk.Label(
             pg_about,
             text=(
-                "Lightweight cross-platform desktop widget (Windows & macOS) that brings Google/ICS calendars, smart local reminders, 7-day weather forecasts, and live RAM/CPU/GPU stats directly onto your desktop in 6 Light/Dark styles."
+                "Lightweight Windows desktop widget that brings Google/ICS calendars, smart local reminders, 7-day weather forecasts, and live RAM/CPU/GPU stats directly onto your desktop in 6 Light/Dark styles."
                 if is_en
-                else "Widget desktop gọn nhẹ cho Windows & macOS, hiển thị trực quan lịch Google/ICS, nhắc lịch cá nhân thông minh, dự báo thời tiết 7 ngày và giám sát hiệu năng RAM/CPU/GPU với 6 phong cách Light/Dark đồng bộ."
+                else "Widget desktop gọn nhẹ cho Windows, hiển thị trực quan lịch Google/ICS, nhắc lịch cá nhân thông minh, dự báo thời tiết 7 ngày và giám sát hiệu năng RAM/CPU/GPU với 6 phong cách Light/Dark đồng bộ."
             ),
             bg=p.card,
             fg=p.ink,
@@ -6088,7 +9153,15 @@ class ESLDeskWidget:
                 win.clipboard_append(APP_EMAIL)
                 win.update()
                 btn_copy_mail.configure(text="✓ OK")
-                win.after(1600, lambda: btn_copy_mail.configure(text="Copy" if is_en else "Sao chép") if win.winfo_exists() else None)
+                if copy_mail_after_id[0]:
+                    try:
+                        win.after_cancel(copy_mail_after_id[0])
+                    except Exception:
+                        pass
+                copy_mail_after_id[0] = win.after(
+                    1600,
+                    lambda: btn_copy_mail.configure(text="Copy" if is_en else "Sao chép") if win.winfo_exists() else None,
+                )
             except Exception:
                 pass
 
@@ -6161,11 +9234,13 @@ class ESLDeskWidget:
         lbl_copy.bind("<Button-1>", lambda _e: webbrowser.open(REPO_URL))
 
         def _save() -> None:
-            new_cals: list[dict] = []
+            new_cals_raw: list[dict] = []
             for idx, r in enumerate(cal_rows):
                 u = r["url"].get().strip()
-                nm = r["name"].get().strip() or f"Lịch {idx + 1}"
+                nm = r["name"].get().strip() or (f"Cal {idx + 1}" if is_en else f"Lịch {idx + 1}")
                 en = bool(r["enabled"].get())
+                cid = str(r.get("id") or "").strip()
+                ccol = normalize_color_hex(r["color"].get(), DEFAULT_CALENDAR_COLORS[idx % len(DEFAULT_CALENDAR_COLORS)])
                 if not u:
                     continue
                 if "•" in u:
@@ -6185,7 +9260,13 @@ class ESLDeskWidget:
                         parent=win,
                     )
                     return
-                new_cals.append({"name": nm, "url": u, "enabled": en})
+                item_d: dict[str, Any] = {"name": nm, "url": u, "enabled": en, "color": ccol}
+                if cid:
+                    item_d["id"] = cid
+                new_cals_raw.append(item_d)
+
+            local_col_new = normalize_color_hex(var_local_color.get(), DEFAULT_CALENDAR_COLORS[0])
+            new_cals = normalize_calendar_configs(new_cals_raw, local_color=local_col_new)
 
             try:
                 rem_mins = int(var_rem_mins.get().strip())
@@ -6202,78 +9283,129 @@ class ESLDeskWidget:
                 )
                 return
 
-            prev_rem = self.cfg.get("reminder") if isinstance(self.cfg.get("reminder"), dict) else {}
-            new_rem = {
-                "enabled": bool(var_rem_enabled.get()),
-                "minutes_before": rem_mins,
-                "sound": bool(var_rem_sound.get()),
-            }
-            self.cfg["owner_name"] = var_owner.get().strip() or "Desk Widget"
-            self.cfg["owner_align"] = align_rev.get(var_align_set.get(), "center")
-            if hasattr(self, "var_align"):
-                self.var_align.set(self.cfg["owner_align"])
-            self.cfg["calendars"] = new_cals
-            self.cfg["reminder"] = new_rem
-            if (
-                bool((prev_rem or {}).get("enabled", True)) != new_rem["enabled"]
-                or int((prev_rem or {}).get("minutes_before", 15)) != rem_mins
-            ):
-                self._notified_reminders.clear()
-                self._snooze_reminders.clear()
-            self.cfg["weather"]["auto_location"] = bool(var_auto_loc.get())
             try:
-                self.cfg["weather"]["city"] = var_city.get().strip() or "Hà Nội"
-                self.cfg["weather"]["latitude"] = float(var_lat.get())
-                self.cfg["weather"]["longitude"] = float(var_lon.get())
+                new_lat = float(var_lat.get())
+                new_lon = float(var_lon.get())
             except ValueError:
-                _select_tab("system")
+                _select_tab("weather")
                 messagebox.showerror("Lỗi", "Latitude/Longitude phải là số hợp lệ.", parent=win)
                 return
+
             tz_val = tz_rev.get(var_tz_disp.get(), var_tz.get()).strip()
             if not var_auto_loc.get():
                 if not tz_val or tz.gettz(tz_val) is None:
-                    _select_tab("system")
+                    _select_tab("weather")
                     messagebox.showerror(
                         "Lỗi",
                         "Múi giờ không hợp lệ (hãy chọn từ danh sách múi giờ).",
                         parent=win,
                     )
                     return
-                self.cfg["timezone"] = tz_val
-            self.cfg["scale"] = float(var_scale.get())
-            self.cfg["style"] = style_rev.get(var_style_set.get(), "serif")
-            if hasattr(self, "var_style"):
-                self.var_style.set(self.cfg["style"])
-            self.cfg["theme"] = var_theme_set.get()
-            if hasattr(self, "var_theme"):
-                self.var_theme.set(self.cfg["theme"])
-            self.cfg["temp_unit"] = str(var_temp_set.get() or "C").upper()
-            if hasattr(self, "var_temp_unit"):
-                self.var_temp_unit.set(self.cfg["temp_unit"])
-            self.cfg["language"] = lang_rev.get(var_lang_set.get(), "vi")
-            if hasattr(self, "var_lang"):
-                self.var_lang.set(self.cfg["language"])
-            self.cfg["always_on_top"] = bool(var_topmost_set.get())
-            if hasattr(self, "var_topmost"):
-                self.var_topmost.set(self.cfg["always_on_top"])
-            self.cfg["logo_mode"] = logo_rev.get(var_logo_set.get(), "widget_bg")
-            self.cfg["logo_pos"] = logo_pos_rev.get(var_logo_pos.get(), "before_title")
-            self.cfg["bg_mode"] = bg_mode_rev.get(var_bg_mode.get(), "default")
-            self.cfg["bg_pos"] = bg_pos_rev.get(var_bg_pos.get(), "cover")
-            self.cfg["bg_tone"] = "negative" if var_bg_tone.get() == "negative" else "original"
-            self.cfg["bg_zoom"] = float(var_bg_zoom.get())
-            self.cfg["bg_offset_x"] = float(var_bg_ox.get())
-            self.cfg["bg_offset_y"] = float(var_bg_oy.get())
-            self.cfg["bg_opacity"] = float(var_bg_op.get())
-            if self.cfg["bg_mode"] == "default":
-                self.cfg["bg_image"] = ""
+
+            # Persist WAQI token outside config.json (OS secret store or session memory only)
+            raw_tok = var_waqi_token.get().strip()
+            prev_tok = str(getattr(self, "_waqi_token", "") or "")
+            tok_changed = raw_tok != prev_tok
+            if tok_changed:
+                if raw_tok:
+                    self._waqi_storage = save_waqi_token(raw_tok)
+                    self._waqi_token = raw_tok
+                else:
+                    clear_waqi_token()
+                    self._waqi_token = ""
+                    self._waqi_storage = "none"
+
+            prev_rem = self.cfg.get("reminder") if isinstance(self.cfg.get("reminder"), dict) else {}
+            new_rem = {
+                "enabled": bool(var_rem_enabled.get()),
+                "minutes_before": rem_mins,
+                "sound": bool(var_rem_sound.get()),
+            }
+            new_use_waqi = bool(var_use_waqi.get()) and bool(self._waqi_token)
+            new_auto_loc = bool(var_auto_loc.get())
+            new_city = var_city.get().strip() or "Hà Nội"
+            prev_w = self.cfg.get("weather") or {}
+            weather_changed = (
+                tok_changed
+                or bool(prev_w.get("use_waqi", False)) != new_use_waqi
+                or bool(prev_w.get("auto_location", True)) != new_auto_loc
+                or str(prev_w.get("city", "")) != new_city
+                or round(float(prev_w.get("latitude", 0)), 4) != round(new_lat, 4)
+                or round(float(prev_w.get("longitude", 0)), 4) != round(new_lon, 4)
+            )
+
             auto_val = bool(var_autostart_set.get())
-            self.cfg["auto_start"] = auto_val
+            new_scale = float(var_scale.get())
+            new_style = style_rev.get(var_style_set.get(), "serif")
+            new_theme = var_theme_set.get()
+            new_temp = str(var_temp_set.get() or "C").upper()
+            new_lang = lang_rev.get(var_lang_set.get(), "vi")
+            new_align = align_rev.get(var_align_set.get(), "center")
+            new_topmost = bool(var_topmost_set.get())
+            new_snap = bool(var_snap_set.get())
+            new_bg_mode = bg_mode_rev.get(var_bg_mode.get(), "default")
+
+            def _apply_all(c: dict) -> None:
+                c["owner_name"] = var_owner.get().strip() or "Desk Widget"
+                c["owner_align"] = new_align
+                c["calendars"] = new_cals
+                c["local_calendar_color"] = local_col_new
+                c["reminder"] = new_rem
+                wc = c.setdefault("weather", {})
+                wc["auto_location"] = new_auto_loc
+                wc["city"] = new_city
+                wc["latitude"] = new_lat
+                wc["longitude"] = new_lon
+                wc["use_waqi"] = new_use_waqi
+                wc.pop("waqi_token", None)
+                if not new_auto_loc:
+                    c["timezone"] = tz_val
+                c["scale"] = new_scale
+                c["style"] = new_style
+                c["theme"] = new_theme
+                c["temp_unit"] = new_temp
+                c["language"] = new_lang
+                c["always_on_top"] = new_topmost
+                c["edge_snap"] = new_snap
+                c["logo_mode"] = logo_rev.get(var_logo_set.get(), "widget_bg")
+                c["logo_pos"] = logo_pos_rev.get(var_logo_pos.get(), "before_title")
+                c["bg_mode"] = new_bg_mode
+                c["bg_pos"] = bg_pos_rev.get(var_bg_pos.get(), "cover")
+                c["bg_tone"] = "negative" if var_bg_tone.get() == "negative" else "original"
+                c["bg_zoom"] = float(var_bg_zoom.get())
+                c["bg_offset_x"] = float(var_bg_ox.get())
+                c["bg_offset_y"] = float(var_bg_oy.get())
+                c["bg_opacity"] = float(var_bg_op.get())
+                if new_bg_mode == "default":
+                    c["bg_image"] = ""
+                c["auto_start"] = auto_val
+
+            self._update_config(_apply_all, persist=True, bump_gen=True)
+            if weather_changed:
+                self.weather_client.invalidate_cache()
+            if (
+                bool((prev_rem or {}).get("enabled", True)) != new_rem["enabled"]
+                or int((prev_rem or {}).get("minutes_before", 15)) != rem_mins
+            ):
+                self._notified_reminders.clear()
+                self._snooze_reminders.clear()
+            if hasattr(self, "var_align"):
+                self.var_align.set(new_align)
+            if hasattr(self, "var_style"):
+                self.var_style.set(new_style)
+            if hasattr(self, "var_theme"):
+                self.var_theme.set(new_theme)
+            if hasattr(self, "var_temp_unit"):
+                self.var_temp_unit.set(new_temp)
+            if hasattr(self, "var_lang"):
+                self.var_lang.set(new_lang)
+            if hasattr(self, "var_topmost"):
+                self.var_topmost.set(new_topmost)
             if hasattr(self, "var_autostart"):
                 self.var_autostart.set(auto_val)
             set_autostart(auto_val, _active_icon_path(self.cfg))
             self._clear_live_preview()
-            save_config(self.cfg)
+            self._sync_tray_state()
             self._apply_z_order()
             self._build_menu()
             try:
@@ -6282,6 +9414,8 @@ class ESLDeskWidget:
             except Exception:
                 pass
             win.destroy()
+            self._redraw_from_state()
+            self._clamp_widget_to_visible()
             self.trigger_refresh(force_weather=True)
 
         make_pill_button(
@@ -6309,31 +9443,99 @@ class ESLDeskWidget:
             font=("Segoe UI", 10, "bold"),
         ).pack(side="right")
 
+        win._settings_tabs = tab_pages  # type: ignore[attr-defined]
+        win._settings_nav_items = nav_items  # type: ignore[attr-defined]
+        win._select_tab_fn = _select_tab  # type: ignore[attr-defined]
+
+        def _cleanup_settings_refs(e: tk.Event) -> None:
+            if e.widget is not win:
+                return
+            if copy_mail_after_id[0]:
+                aid_cm = copy_mail_after_id[0]
+                copy_mail_after_id[0] = None
+                try:
+                    win.after_cancel(aid_cm)
+                except Exception:
+                    pass
+            self._settings_logo_sync = None
+            self._settings_lock_sync = None
+            for ni in nav_items.values():
+                cv_n = ni.get("canvas")
+                if cv_n is not None and hasattr(cv_n, "_nav_refs"):
+                    cv_n._nav_refs = None  # type: ignore[attr-defined]
+                ni["img_idle"] = None
+                ni["img_hover"] = None
+                ni["img_active"] = None
+            nav_items.clear()
+            style_tile_refs.clear()
+            for lbl_r in (b_lbl, lic_lbl):
+                if hasattr(lbl_r, "_pill_refs"):
+                    lbl_r._pill_refs = None  # type: ignore[attr-defined]
+                if hasattr(lbl_r, "_retheme_fn"):
+                    lbl_r._retheme_fn = None  # type: ignore[attr-defined]
+            for attr in ("_settings_tabs", "_settings_nav_items", "_select_tab_fn"):
+                if hasattr(win, attr):
+                    setattr(win, attr, None)
+
+        win.bind("<Destroy>", _cleanup_settings_refs, add="+")
         if restore_pos is not None:
             win.update_idletasks()
-            win.geometry(f"+{restore_pos[0]}+{restore_pos[1]}")
+            ww = max(1, win.winfo_reqwidth())
+            wh = max(1, win.winfo_reqheight())
+            px, py = clamp_rect_to_visible_work_area(restore_pos[0], restore_pos[1], ww, wh, hwnd=self._window_hwnd(self.root))
+            win.geometry(f"+{px}+{py}")
             win.deiconify()
             win.lift()
         else:
+            win.update_idletasks()
+            ww = max(1, win.winfo_reqwidth())
+            wh = max(1, win.winfo_reqheight())
+            hwnd = self._window_hwnd(self.root)
+            wa_l, wa_t, wa_r, wa_b = get_work_area_for_rect(
+                self.root.winfo_x(), self.root.winfo_y(), max(1, self.root.winfo_width()), max(1, self.root.winfo_height()), hwnd=hwnd
+            )
+            px = wa_l + max(0, ((wa_r - wa_l) - ww) // 2)
+            py = wa_t + max(0, ((wa_b - wa_t) - wh) // 2)
+            px, py = clamp_rect_to_visible_work_area(px, py, ww, wh, hwnd=hwnd)
+            win.geometry(f"+{px}+{py}")
             self._reveal_popup_window(win)
 
     @staticmethod
-    def _cleanup_pid_file() -> None:
+    def _cleanup_pid_file(pid_path: str | None = None, expected_pid: int | None = None) -> None:
+        target = pid_path or PID_PATH
+        my_pid = int(expected_pid if expected_pid is not None else os.getpid())
         try:
-            if os.path.exists(PID_PATH):
-                with open(PID_PATH, "r", encoding="utf-8") as f:
-                    pid_txt = f.read().strip()
-                if pid_txt == str(os.getpid()):
-                    os.remove(PID_PATH)
+            sp = _pid_stop_sentinel_path(my_pid, target)
+            if os.path.exists(sp):
+                os.remove(sp)
+        except Exception:
+            pass
+        try:
+            rec = _read_pid_record(target)
+            if rec is not None and int(rec["pid"]) == my_pid and os.path.exists(target):
+                os.remove(target)
         except Exception:
             pass
 
     def quit(self) -> None:
-        if self._exiting:
+        if self._closing or self._exiting:
             return
+        self._closing = True
         self._exiting = True
+        self._cancel_all_after()
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+            self._tray = None
         self._close_detail_popup()
         self._close_reminder_popup()
+        self._cleanup_pid_file()
+        try:
+            self.sys_monitor.close()
+        except Exception:
+            pass
         for win_attr in ("_settings_win", "_reminders_win", "_event_editor_win"):
             w = getattr(self, win_attr, None)
             if w is not None:
@@ -6343,7 +9545,11 @@ class ESLDeskWidget:
                 except Exception:
                     pass
                 setattr(self, win_attr, None)
-        self._cleanup_pid_file()
+        self._photo = None
+        self._photo_sig = None
+        for _vattr in ("var_lock_position", "var_topmost", "var_align", "var_style", "var_theme", "var_temp_unit", "var_lang", "var_autostart", "var_logo_mode"):
+            if hasattr(self, _vattr):
+                setattr(self, _vattr, None)
         try:
             self.root.quit()
         except Exception:
@@ -6352,6 +9558,7 @@ class ESLDeskWidget:
             self.root.destroy()
         except Exception:
             pass
+        _destroy_cached_hicons()
 
     def run(self) -> None:
         try:

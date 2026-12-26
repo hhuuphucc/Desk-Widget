@@ -1,11 +1,9 @@
-"""Cross-platform PyInstaller build script for desk-widget (Windows .exe & macOS .app/.dmg)."""
+"""PyInstaller build script for desk-widget (Windows .exe)."""
 
 from __future__ import annotations
 
 import argparse
 import os
-import platform
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -62,24 +60,6 @@ VSVersionInfo(
     return out_path
 
 
-def _patch_macos_info_plist(app_path: str) -> None:
-    """Embed version and Copyright metadata into macOS .app bundle Info.plist."""
-    plist_path = os.path.join(app_path, "Contents", "Info.plist")
-    if not os.path.exists(plist_path):
-        return
-    with open(plist_path, "rb") as f:
-        data = plistlib.load(f)
-    data["CFBundleName"] = "desk-widget"
-    data["CFBundleDisplayName"] = "desk-widget"
-    data["CFBundleIdentifier"] = "com.deskwidget.app"
-    data["CFBundleShortVersionString"] = APP_VERSION
-    data["CFBundleVersion"] = APP_VERSION
-    data["NSHumanReadableCopyright"] = f"{APP_COPYRIGHT} ({APP_LICENSE})"
-    data["NSHighResolutionCapable"] = True
-    with open(plist_path, "wb") as f:
-        plistlib.dump(data, f)
-
-
 def _ensure_pyinstaller() -> None:
     try:
         import PyInstaller  # noqa: F401
@@ -93,7 +73,7 @@ def build(public: bool = False) -> str:
     os.chdir(ROOT)
     _ensure_pyinstaller()
 
-    sep = ";" if sys.platform == "win32" else ":"
+    sep = ";"
     dist_dir = os.path.join(ROOT, "dist")
     build_dir = os.path.join(ROOT, "build")
     staging_assets = os.path.join(build_dir, "_stage_assets")
@@ -101,11 +81,25 @@ def build(public: bool = False) -> str:
         shutil.rmtree(staging_assets)
     os.makedirs(staging_assets, exist_ok=True)
 
-    # Copy non-personal assets (or all assets for local dev build)
+    # Copy non-personal assets (exclude private/personal files on --public builds)
+    _PUBLIC_EXCLUDED_EXACT = frozenset({
+        "config.json",
+        "session.json",
+        ".waqi_secret.bin",
+        "widget.pid",
+    })
+    _PUBLIC_EXCLUDED_PREFIXES = ("emblem_", "custom_")
+    _PUBLIC_EXCLUDED_SUFFIXES = (".ics",)
+
     src_assets = os.path.join(ROOT, "assets")
     if os.path.isdir(src_assets):
         for fn in os.listdir(src_assets):
-            if public and fn.startswith("emblem_"):
+            fn_low = fn.lower()
+            if public and (
+                fn_low in _PUBLIC_EXCLUDED_EXACT
+                or fn_low.startswith(_PUBLIC_EXCLUDED_PREFIXES)
+                or fn_low.endswith(_PUBLIC_EXCLUDED_SUFFIXES)
+            ):
                 continue
             src_p = os.path.join(src_assets, fn)
             if os.path.isfile(src_p):
@@ -127,55 +121,20 @@ def build(public: bool = False) -> str:
         cmd.append(f"--add-data={icon_file}{sep}.")
         cmd.extend(["--icon", icon_file])
 
-    if sys.platform == "win32":
-        ver_file = _write_win_version_file(os.path.join(build_dir, "win_version_info.txt"))
-        cmd.extend(["--version-file", ver_file, "--onefile"])
-    else:
-        cmd.append("--onedir")
+    ver_file = _write_win_version_file(os.path.join(build_dir, "win_version_info.txt"))
+    cmd.extend(["--version-file", ver_file, "--onefile"])
 
     cmd.append(os.path.join(ROOT, "widget.py"))
     print("Running:", " ".join(cmd))
     subprocess.check_call(cmd)
 
-    if sys.platform == "win32":
-        out_path = os.path.join(dist_dir, "desk-widget.exe")
-        print("Built Windows executable:", out_path)
-        return out_path
-
-    if sys.platform == "darwin":
-        app_path = os.path.join(dist_dir, "desk-widget.app")
-        _patch_macos_info_plist(app_path)
-        arch = "apple-silicon" if platform.machine().lower() in ("arm64", "aarch64") else "intel"
-        dmg_path = os.path.join(dist_dir, f"desk-widget-macos-{arch}.dmg")
-        if os.path.exists(dmg_path):
-            os.remove(dmg_path)
-        if shutil.which("hdiutil") and os.path.isdir(app_path):
-            subprocess.check_call(
-                [
-                    "hdiutil",
-                    "create",
-                    "-volname",
-                    "desk-widget",
-                    "-srcfolder",
-                    app_path,
-                    "-ov",
-                    "-format",
-                    "UDZO",
-                    dmg_path,
-                ]
-            )
-            print("Built macOS DMG:", dmg_path)
-            return dmg_path
-        print("Built macOS app bundle:", app_path)
-        return app_path
-
-    out_dir = os.path.join(dist_dir, "desk-widget")
-    print("Built binary bundle:", out_dir)
-    return out_dir
+    out_path = os.path.join(dist_dir, "desk-widget.exe")
+    print("Built Windows executable:", out_path)
+    return out_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Package desk-widget as a standalone desktop app.")
+    parser = argparse.ArgumentParser(description="Package desk-widget as a standalone Windows executable.")
     parser.add_argument(
         "--public",
         action="store_true",

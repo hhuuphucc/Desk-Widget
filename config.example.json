@@ -14,11 +14,16 @@
   "logo_pos": "before_title",
   "calendars": [
     {
+      "id": "cal-personal",
       "name": "Cá nhân",
       "url": "",
-      "enabled": true
+      "enabled": true,
+      "color": "#2B6CB0"
     }
   ],
+  "local_calendar_color": "#2B6CB0",
+  "dot_color_mode": "auto",
+  "lunar_dot_color": "",
   "refresh_seconds": 60,
   "sys_refresh_seconds": 2.0,
   "timezone": "Asia/Ho_Chi_Minh",
@@ -28,6 +33,8 @@
   "language": "vi",
   "auto_start": false,
   "always_on_top": false,
+  "lock_position": false,
+  "edge_snap": true,
   "scale": 1.0,
   "window_x": null,
   "window_y": null,
@@ -42,6 +49,7 @@
     "city": "Hà Nội",
     "latitude": 21.0285,
     "longitude": 105.8542,
-    "cache_minutes": 15
+    "cache_minutes": 15,
+    "use_waqi": false
   }
 }

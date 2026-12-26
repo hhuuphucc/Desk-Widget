@@ -1,14 +1,13 @@
-"""GitHub Releases update checker (cross-platform Windows & macOS Intel/Apple Silicon)."""
+"""GitHub Releases update checker for Windows."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import platform
 import re
 import sys
 import requests
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "2.0.0"
 APP_AUTHOR = "hhuuphucc"
 APP_EMAIL = "hhuuphucc@gmail.com"
 APP_COPYRIGHT = "Copyright (c) 2026 hhuuphucc"
@@ -50,29 +49,16 @@ def pick_asset_for_platform(
     sys_platform: str | None = None,
     machine: str | None = None,
 ) -> dict | None:
-    """Pick the best matching GitHub Release asset for the user's OS & CPU architecture."""
+    """Pick the matching Windows .exe GitHub Release asset."""
+    _ = machine
     if not assets:
         return None
     plat = (sys_platform or sys.platform).lower()
-    mach = (machine or platform.machine()).lower()
 
     if plat == "win32":
         for a in assets:
             nm = str(a.get("name") or "").lower()
             if nm.endswith(".exe"):
-                return a
-        return None
-
-    if plat == "darwin":
-        is_arm = mach in ("arm64", "aarch64")
-        preferred = ("apple-silicon", "arm64") if is_arm else ("intel", "x86_64", "x64")
-        for a in assets:
-            nm = str(a.get("name") or "").lower()
-            if nm.endswith(".dmg") and any(k in nm for k in preferred):
-                return a
-        for a in assets:
-            nm = str(a.get("name") or "").lower()
-            if nm.endswith(".dmg"):
                 return a
         return None
 

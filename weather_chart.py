@@ -1,4 +1,4 @@
-"""Apple Weather-inspired HiDPI hourly chart renderer and spline scrubber helpers."""
+"""HiDPI hourly weather chart renderer and spline scrubber helpers."""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ import sys
 from typing import Any
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+from icon_renderer import composite_icon, render_metric_icon_rgba, render_weather_icon_rgba
 from weather_client import DayForecast, HourlyPoint, weather_desc_for_lang, wind_dir_label
+
+MAX_SCRUB_HOUR = 23.0 + 59.0 / 60.0
 
 
 def _c_to_f(val_c: float) -> float:
@@ -18,46 +21,35 @@ def _c_to_f(val_c: float) -> float:
 
 
 def _load_chart_font(
-    size_px: int, bold: bool = False, serif: bool = False
+    size_px: int, bold: bool = False, serif: bool = False, weight: str = ""
 ) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    w_norm = (weight or ("bold" if bold else "regular")).strip().lower()
+    is_bold = w_norm == "bold"
+    is_semi = w_norm == "semibold"
     candidates: list[str] = []
     if sys.platform == "win32":
         win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
         if serif:
-            names = ("palab.ttf", "georgiab.ttf", "segoeuib.ttf") if bold else ("pala.ttf", "georgia.ttf", "segoeui.ttf")
+            if is_bold:
+                names = ("palab.ttf", "georgiab.ttf", "segoeuib.ttf")
+            elif is_semi:
+                names = ("palab.ttf", "georgiab.ttf", "seguisb.ttf", "segoeuib.ttf")
+            else:
+                names = ("pala.ttf", "georgia.ttf", "segoeui.ttf")
         else:
-            names = ("segoeuib.ttf", "arialbd.ttf") if bold else ("segoeui.ttf", "arial.ttf")
+            if is_bold:
+                names = ("segoeuib.ttf", "arialbd.ttf")
+            elif is_semi:
+                names = ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf")
+            else:
+                names = ("segoeui.ttf", "arial.ttf")
         candidates.extend(os.path.join(win_fonts, nm) for nm in names)
-    elif sys.platform == "darwin":
-        if serif:
-            candidates.extend(
-                [
-                    "/System/Library/Fonts/Supplemental/Georgia Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Georgia.ttf",
-                    "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Arial.ttf",
-                ]
-            )
-        elif bold:
-            candidates.extend(
-                [
-                    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-                    "/System/Library/Fonts/SFNS.ttf",
-                    "/Library/Fonts/Arial Bold.ttf",
-                ]
-            )
-        else:
-            candidates.extend(
-                [
-                    "/System/Library/Fonts/Supplemental/Arial.ttf",
-                    "/System/Library/Fonts/SFNS.ttf",
-                    "/Library/Fonts/Arial.ttf",
-                ]
-            )
     else:
         candidates.extend(
             [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf" if (serif and bold) else (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf" if (serif and (is_bold or is_semi)) else (
                     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf" if serif else (
-                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if (is_bold or is_semi) else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
                     )
                 )
             ]
@@ -91,10 +83,10 @@ def _lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> t
 
 
 def _norm_style(style: str) -> str:
-    st = (style or "macos").strip().lower()
+    st = (style or "aqua").strip().lower()
     if st in ("esl",):
         return "sans"
-    return st if st in ("macos", "pixel", "xiaomi", "botanical", "serif", "sans") else "macos"
+    return st if st in ("aqua", "pixel", "xiaomi", "botanical", "serif", "sans") else "aqua"
 
 
 def _eval_stops(val: float, stops: tuple[tuple[float, tuple[int, int, int]], ...]) -> tuple[int, int, int]:
@@ -108,7 +100,7 @@ def _eval_stops(val: float, stops: tuple[tuple[float, tuple[int, int, int]], ...
     return stops[-1][1]
 
 
-def _temp_to_rgb(temp_c: float, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _temp_to_rgb(temp_c: float, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     """Style-harmonized temperature color ramp (°C -> vibrant RGB)."""
     st = _norm_style(style)
     if st == "sans":
@@ -156,20 +148,20 @@ def _temp_to_rgb(temp_c: float, style: str = "macos", is_dark: bool = True) -> t
             (35.0, (214, 78, 96)),
         )
         return _eval_stops(temp_c, stops)
-    # macos / Apple default spectrum
+    # aqua (PANTONE 14-4812 TCX Aqua Splash #85CED1) spectrum
     stops = (
-        (-5.0, (72, 149, 239)),
-        (8.0, (86, 180, 233)),
-        (15.0, (108, 206, 203)),
-        (20.0, (238, 208, 92)),
-        (26.0, (245, 179, 53)),
+        (-5.0, (59, 130, 196)),
+        (8.0, (20, 125, 134)),
+        (16.0, (133, 206, 209)),
+        (22.0, (238, 208, 92)),
+        (27.0, (245, 179, 53)),
         (32.0, (242, 112, 54)),
-        (39.0, (224, 68, 62)),
+        (39.0, (217, 63, 53)),
     )
     return _eval_stops(temp_c, stops)
 
 
-def _rain_to_rgb(val: float, sub_mode: str, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _rain_to_rgb(val: float, sub_mode: str, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     st = _norm_style(style)
     t = max(0.0, min(1.0, (val / 100.0) if sub_mode == "prob" else (val / 6.0)))
     if st == "sans":
@@ -184,10 +176,10 @@ def _rain_to_rgb(val: float, sub_mode: str, style: str = "macos", is_dark: bool 
         return _lerp_rgb((128, 152, 240), (92, 104, 212), t)
     if st == "xiaomi":
         return _lerp_rgb((64, 174, 250), (24, 118, 242), t)
-    return _lerp_rgb((78, 184, 246), (29, 126, 242), t)
+    return _lerp_rgb((133, 206, 209), (20, 125, 134), t)
 
 
-def _wind_to_rgb(val_kmh: float, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _wind_to_rgb(val_kmh: float, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     st = _norm_style(style)
     t = max(0.0, min(1.0, val_kmh / 40.0))
     if st == "sans":
@@ -202,10 +194,10 @@ def _wind_to_rgb(val_kmh: float, style: str = "macos", is_dark: bool = True) -> 
         return _lerp_rgb((102, 192, 184), (118, 112, 214), t)
     if st == "xiaomi":
         return _lerp_rgb((56, 196, 178), (255, 118, 38), t)
-    return _lerp_rgb((78, 205, 196), (56, 165, 235), t)
+    return _lerp_rgb((133, 206, 209), (59, 130, 196), t)
 
 
-def _uv_to_rgb(uv_val: float, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _uv_to_rgb(uv_val: float, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     st = _norm_style(style)
     if st == "sans":
         stops = (
@@ -244,7 +236,7 @@ def _uv_to_rgb(uv_val: float, style: str = "macos", is_dark: bool = True) -> tup
 
 
 def _humidity_to_rgb(
-    val: float, sub_mode: str, style: str = "macos", is_dark: bool = True, unit: str = "C"
+    val: float, sub_mode: str, style: str = "aqua", is_dark: bool = True, unit: str = "C"
 ) -> tuple[int, int, int]:
     if sub_mode == "dew":
         tc = (val - 32.0) * 5.0 / 9.0 if unit == "F" else val
@@ -264,7 +256,7 @@ def _humidity_to_rgb(
     return _lerp_rgb((82, 196, 246), (42, 126, 238), t)
 
 
-def _visibility_to_rgb(km_val: float, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _visibility_to_rgb(km_val: float, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     st = _norm_style(style)
     t = max(0.0, min(1.0, km_val / 20.0))
     if st == "sans":
@@ -276,7 +268,7 @@ def _visibility_to_rgb(km_val: float, style: str = "macos", is_dark: bool = True
     return _lerp_rgb((218, 162, 82), (76, 188, 238), t)
 
 
-def _pressure_to_rgb(val: float, sub_mode: str, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _pressure_to_rgb(val: float, sub_mode: str, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     hpa = val / 0.750062 if sub_mode == "mmhg" else (val / 0.02953 if sub_mode == "inhg" else val)
     st = _norm_style(style)
     if st == "sans":
@@ -323,7 +315,7 @@ def _pm25_to_eff_aqi(pm25: float) -> float:
     return 500.0
 
 
-def _aqi_to_rgb(val: float, sub_mode: str, style: str = "macos", is_dark: bool = True) -> tuple[int, int, int]:
+def _aqi_to_rgb(val: float, sub_mode: str, style: str = "aqua", is_dark: bool = True) -> tuple[int, int, int]:
     aqi_v = _pm25_to_eff_aqi(val) if sub_mode == "pm25" else max(0.0, float(val))
     st = _norm_style(style)
     if st == "sans":
@@ -387,15 +379,18 @@ class ChartMetrics:
     current_override: float | None = None
     curve_values: list[float] | None = None
     curve_mode: str = "auto"
+    has_data: bool = True
+    raw_values: list[float | None] | None = None
+    next_hour_0: HourlyPoint | None = None
 
     def hour_to_x(self, hour_f: float) -> float:
-        h = max(0.0, min(23.0, float(hour_f)))
-        return self.plot_x1 + (h / 23.0) * (self.plot_x2 - self.plot_x1)
+        h = max(0.0, min(MAX_SCRUB_HOUR, float(hour_f)))
+        return self.plot_x1 + (h / MAX_SCRUB_HOUR) * (self.plot_x2 - self.plot_x1)
 
     def x_to_hour(self, x: float) -> float:
         span = max(1.0, self.plot_x2 - self.plot_x1)
         frac = max(0.0, min(1.0, (float(x) - self.plot_x1) / span))
-        return frac * 23.0
+        return frac * MAX_SCRUB_HOUR
 
     def value_to_y(self, val: float) -> float:
         span = max(0.001, self.y_max - self.y_min)
@@ -452,6 +447,7 @@ def build_fallback_24h(fc: DayForecast) -> list[HourlyPoint]:
                         us_aqi_ozone=last_pt.us_aqi_ozone,
                         us_aqi_so2=last_pt.us_aqi_so2,
                         us_aqi_co=last_pt.us_aqi_co,
+                        is_day=bool(getattr(last_pt, "is_day", True)),
                     )
                 )
         return out
@@ -488,6 +484,31 @@ def build_fallback_24h(fc: DayForecast) -> list[HourlyPoint]:
     avg_rain = float(fc.rain_sum_mm or 0.0) / 24.0
     base_wind = max(2.0, float(fc.wind_max_kmh or 8) * 0.65)
     uv_peak = max(0.0, float(getattr(fc, "uv_max", 0.0) or 4.0))
+
+    # Determine sunrise/sunset hours for night icon/description synthesis when hourly_24h is missing.
+    sr_h, ss_h = 6.0, 18.0
+    sr_dt = getattr(fc, "sunrise_dt", None)
+    ss_dt = getattr(fc, "sunset_dt", None)
+    if sr_dt is not None and ss_dt is not None:
+        sr_h = sr_dt.hour + sr_dt.minute / 60.0
+        ss_h = ss_dt.hour + ss_dt.minute / 60.0
+    else:
+        for attr, default_h in (("sunrise", 6.0), ("sunset", 18.0)):
+            raw_s = str(getattr(fc, attr, "") or "").strip()
+            if ":" in raw_s:
+                try:
+                    hh_s, mm_s = raw_s.split(":", 1)
+                    val_h = int(hh_s) + int(mm_s[:2]) / 60.0
+                    if attr == "sunrise":
+                        sr_h = val_h
+                    else:
+                        ss_h = val_h
+                except ValueError:
+                    if attr == "sunrise":
+                        sr_h = default_h
+                    else:
+                        ss_h = default_h
+
     out = []
     for h in range(24):
         # Smooth diurnal temperature shape (coolest ~05:00, warmest ~14:00)
@@ -500,6 +521,14 @@ def build_fallback_24h(fc: DayForecast) -> list[HourlyPoint]:
         w_spd = round(base_wind * (0.75 + 0.45 * diurnal), 1)
         hum_v = max(40, min(95, int(round(82 - 22 * diurnal))))
         uv_curve = (math.sin((h - 6.0) * math.pi / 12.0) ** 1.35) if 6 <= h <= 18 else 0.0
+        h_is_day = (sr_h <= float(h) < ss_h) if ss_h > sr_h else (float(h) >= sr_h or float(h) < ss_h)
+        h_icon = fc.icon
+        if not h_is_day:
+            if fc.weather_code in (0, 1) or fc.icon == "sun":
+                h_icon = "moon"
+            elif fc.weather_code == 2 or fc.icon == "partly":
+                h_icon = "partly_night"
+        h_desc = weather_desc_for_lang(fc.weather_code, fc.desc, lang="vi", is_day=h_is_day)
         out.append(
             HourlyPoint(
                 hour=h,
@@ -507,8 +536,8 @@ def build_fallback_24h(fc: DayForecast) -> list[HourlyPoint]:
                 temp_c=round(temp_c, 1),
                 feels_like_c=round(temp_c - 0.5, 1),
                 weather_code=fc.weather_code,
-                icon=fc.icon,
-                desc=fc.desc,
+                icon=h_icon,
+                desc=h_desc,
                 rain_prob=max(0, min(100, r_prob)),
                 rain_mm=round(avg_rain * (1.5 if 12 <= h <= 19 else 0.7), 2),
                 wind_kmh=w_spd,
@@ -519,6 +548,7 @@ def build_fallback_24h(fc: DayForecast) -> list[HourlyPoint]:
                 dew_point_c=round(temp_c - (100.0 - hum_v) / 5.0, 1),
                 visibility_km=7.5 if (fc.icon in ("rain", "storm") or r_prob >= 55) else 14.0,
                 pressure_hpa=round(1014.0 + 1.6 * math.sin((h - 4.0) * math.pi / 12.0), 1),
+                is_day=h_is_day,
             )
         )
     return out
@@ -610,25 +640,70 @@ def _pchip_coeffs(vals: tuple[float, ...]) -> tuple[tuple[float, float, float, f
     return tuple(coeffs)
 
 
+def _metric_val_from_point(pt: HourlyPoint | None, metric: str, sub_mode: str, unit: str) -> float | None:
+    """Extract the scalar metric value from an HourlyPoint without coercing None to 0."""
+    if pt is None:
+        return None
+    if metric == "temp":
+        raw = pt.feels_like_c if sub_mode == "feels" else pt.temp_c
+        return None if raw is None else (_c_to_f(float(raw)) if unit == "F" else float(raw))
+    if metric == "aqi":
+        raw = pt.pm2_5 if sub_mode == "pm25" else pt.us_aqi
+        return None if raw is None else max(0.0, float(raw))
+    if metric == "uv":
+        raw = pt.uv_index
+        return None if raw is None else max(0.0, float(raw))
+    if metric == "rain":
+        raw = float(pt.rain_prob) if sub_mode == "prob" else pt.rain_mm
+        return None if raw is None else max(0.0, float(raw))
+    if metric == "wind":
+        raw = pt.wind_gust_kmh if sub_mode == "gust" else pt.wind_kmh
+        return None if raw is None else max(0.0, float(raw))
+    if metric == "humidity":
+        if sub_mode == "dew":
+            raw = pt.dew_point_c
+            return None if raw is None else (_c_to_f(float(raw)) if unit == "F" else float(raw))
+        raw = pt.humidity
+        return None if raw is None else max(0.0, min(100.0, float(raw)))
+    if metric == "visibility":
+        raw = pt.visibility_km
+        return None if raw is None else max(0.0, float(raw))
+    if metric == "pressure":
+        raw = pt.pressure_hpa
+        if raw is None:
+            return None
+        hp = float(raw)
+        if sub_mode == "mmhg":
+            return round(hp * 0.750062, 1)
+        if sub_mode == "inhg":
+            return round(hp * 0.02953, 2)
+        return hp
+    return None
+
+
 def sample_series(
     values: list[float],
     hour_f: float,
     min_val: float | None = None,
     max_val: float | None = None,
     mode: str = "auto",
+    next_val: float | None = None,
 ) -> float:
-    """Smooth spline interpolation across 24 hourly points (C2 cubic spline or monotone PCHIP)."""
-    n = len(values)
+    """Smooth spline interpolation across 24 hourly points (optionally extended to hour 24)."""
+    if next_val is not None and math.isfinite(float(next_val)):
+        vals_t = tuple(float(v) for v in values) + (float(next_val),)
+    else:
+        vals_t = tuple(float(v) for v in values)
+    n = len(vals_t)
     if n == 0:
         return 0.0
     if n == 1:
-        return float(values[0])
+        return vals_t[0]
 
     x = max(0.0, min(float(n - 1), float(hour_f)))
     i = min(n - 2, int(math.floor(x)))
     t = x - i
 
-    vals_t = tuple(float(v) for v in values)
     use_pchip = mode == "pchip" or (mode == "auto" and min_val is not None)
     coeffs = _pchip_coeffs(vals_t) if use_pchip else _natural_cubic_coeffs(vals_t)
     a, b, c, d = coeffs[i]
@@ -641,22 +716,105 @@ def sample_series(
     return v
 
 
+def _normalize_hour_for_label(hour_f: float) -> float:
+    """Normalize fractional hour, wrapping >= 24.0 for midnight rollover while keeping 23:00..23:59 intact."""
+    raw_h = float(hour_f)
+    if not math.isfinite(raw_h):
+        return 0.0
+    if raw_h >= 24.0:
+        return raw_h % 24.0
+    return max(0.0, min(MAX_SCRUB_HOUR, raw_h))
+
+
 def _format_hour_label(hour_f: float, exact_now_hour: float | None = None) -> str:
-    if exact_now_hour is not None and abs(hour_f - exact_now_hour) < 0.04:
-        hh = int(math.floor(exact_now_hour)) % 24
-        mm = int(round((exact_now_hour - hh) * 60)) % 60
-        return f"{hh:02d}:{mm:02d}"
-    total_mins = int(round(max(0.0, min(23.75, hour_f)) * 60))
-    hh = (total_mins // 60) % 24
-    mm = total_mins % 60
-    return f"{hh:02d}:{mm:02d}"
+    h_norm = _normalize_hour_for_label(hour_f)
+    if exact_now_hour is not None and math.isfinite(float(exact_now_hour)):
+        now_norm = _normalize_hour_for_label(exact_now_hour)
+        if abs(h_norm - now_norm) < 0.04:
+            total_now_mins = int(round((now_norm % 24.0) * 60.0)) % 1440
+            return f"{total_now_mins // 60:02d}:{total_now_mins % 60:02d}"
+    total_mins = int(round(h_norm * 60.0)) % 1440
+    return f"{total_mins // 60:02d}:{total_mins % 60:02d}"
 
 
-def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]:
-    """Compute interpolated hero values and scrubber coordinates for any fractional hour 0..23."""
-    h = max(0.0, min(23.0, float(hour_f)))
+def _sample_optional_series(
+    pts: list[HourlyPoint],
+    attr: str,
+    h_interp: float,
+    next_pt: HourlyPoint | None = None,
+) -> float | None:
+    """Interpolate an optional hourly attribute without ever coercing missing None values to 0.
+
+    When `next_pt` provides a valid (non-None) value for `attr`, smoothly interpolates
+    from hour 23 toward hour 24 (`next_pt`). When absent/None, holds steady at hour 23.
+    """
+    raw = [getattr(p, attr, None) for p in pts]
+    if next_pt is not None:
+        nv = getattr(next_pt, attr, None)
+        if nv is not None:
+            raw.append(nv)
+    if all(v is None for v in raw):
+        return None
+    if all(v is not None for v in raw):
+        seq = [float(v) for v in raw]
+        return max(0.0, sample_series(seq, h_interp, min_val=0.0, mode="pchip"))
+    n = len(raw)
+    if n == 0:
+        return None
+    idx_f = max(0.0, min(float(n - 1), float(h_interp)))
+    # Find nearest valid left and right samples; only interpolate across small gaps (<= 2 hours).
+    lo_idx = int(math.floor(idx_f))
+    hi_idx = int(math.ceil(idx_f))
+    if raw[lo_idx] is not None and raw[hi_idx] is not None:
+        if lo_idx == hi_idx:
+            return max(0.0, float(raw[lo_idx]))
+        t = idx_f - lo_idx
+        return max(0.0, float(raw[lo_idx]) * (1.0 - t) + float(raw[hi_idx]) * t)
+    left_i: int | None = None
+    for i in range(lo_idx, -1, -1):
+        if raw[i] is not None:
+            left_i = i
+            break
+    right_i: int | None = None
+    for i in range(hi_idx, n):
+        if raw[i] is not None:
+            right_i = i
+            break
+    if left_i is not None and right_i is not None and (right_i - left_i) <= 2:
+        t = (idx_f - left_i) / float(right_i - left_i)
+        return max(0.0, float(raw[left_i]) * (1.0 - t) + float(raw[right_i]) * t)
+    if left_i is not None and (idx_f - left_i) <= 0.5:
+        return max(0.0, float(raw[left_i]))
+    if right_i is not None and (right_i - idx_f) <= 0.5:
+        return max(0.0, float(raw[right_i]))
+    return None
+
+
+def sample_point_at_hour(metrics: ChartMetrics, hour_f: float, lang: str | None = None) -> dict[str, Any]:
+    """Compute interpolated hero values and scrubber coordinates for any fractional hour (00:00..23:59)."""
+    # Compare raw/normalized hour against now_hour across full [0.0, MAX_SCRUB_HOUR].
+    h_label = _normalize_hour_for_label(hour_f)
+    now_h = (
+        _normalize_hour_for_label(metrics.now_hour)
+        if (metrics.now_hour is not None and math.isfinite(float(metrics.now_hour)))
+        else None
+    )
+    h = max(0.0, min(MAX_SCRUB_HOUR, h_label))
     pts = metrics.points
-    nearest = pts[min(len(pts) - 1, max(0, int(round(h))))]
+    next_pt = metrics.next_hour_0
+    if next_pt is not None and h >= 23.5:
+        nearest = next_pt
+    else:
+        nearest = pts[min(len(pts) - 1, max(0, int(round(h))))]
+
+    def _next_num(attr: str) -> float | None:
+        if next_pt is None:
+            return None
+        val = getattr(next_pt, attr, None)
+        if val is None:
+            return None
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
 
     temps_c = [p.temp_c for p in pts]
     feels_c = [p.feels_like_c for p in pts]
@@ -669,7 +827,10 @@ def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]
     dews_c = [float(p.dew_point_c) for p in pts]
     viss = [float(p.visibility_km) for p in pts]
     presss = [float(p.pressure_hpa) for p in pts]
-    has_aqi = any(getattr(p, "us_aqi", None) is not None for p in pts)
+    has_aqi = any(
+        (getattr(p, "us_aqi", None) is not None or getattr(p, "pm2_5", None) is not None)
+        for p in pts
+    )
 
     val_floor = (
         0.0
@@ -687,19 +848,48 @@ def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]
         )
         else None
     )
-    is_at_now = metrics.now_hour is not None and abs(h - metrics.now_hour) < 0.04
+    is_at_now = now_h is not None and abs(h_label - now_h) < 0.04
+    next_metric_v = _metric_val_from_point(next_pt, metrics.metric, metrics.sub_mode, metrics.unit)
 
+    cur_val: float | None
     if is_at_now and metrics.current_override is not None:
         cur_val = float(metrics.current_override)
+    elif not metrics.has_data:
+        cur_val = None
+    elif metrics.metric == "aqi" and metrics.raw_values is not None and any(v is None for v in metrics.raw_values):
+        attr_m = "pm2_5" if metrics.sub_mode == "pm25" else "us_aqi"
+        cur_val = _sample_optional_series(pts, attr_m, h, next_pt=next_pt)
+    elif not metrics.values:
+        cur_val = None
     else:
-        cur_val = sample_series(metrics.values, h, min_val=val_floor, max_val=val_ceil, mode=metrics.curve_mode)
+        cur_val = sample_series(
+            metrics.values,
+            h,
+            min_val=val_floor,
+            max_val=val_ceil,
+            mode=metrics.curve_mode,
+            next_val=next_metric_v,
+        )
 
     c_vals = metrics.curve_values if metrics.curve_values is not None else metrics.values
-    curve_val = sample_series(c_vals, h, min_val=val_floor, max_val=val_ceil, mode=metrics.curve_mode)
+    if metrics.has_data and metrics.metric == "aqi" and metrics.raw_values is not None and any(v is None for v in metrics.raw_values):
+        scrubber_y = metrics.value_to_y(cur_val) if cur_val is not None else metrics.plot_y2
+    elif metrics.has_data and c_vals:
+        curve_val = sample_series(
+            c_vals,
+            h,
+            min_val=val_floor,
+            max_val=val_ceil,
+            mode=metrics.curve_mode,
+            next_val=next_metric_v,
+        )
+        scrubber_y = metrics.value_to_y(curve_val)
+    else:
+        scrubber_y = metrics.plot_y2
 
-    t_c = sample_series(temps_c, h, mode="spline")
-    f_c = sample_series(feels_c, h, mode="spline")
-    d_c = sample_series(dews_c, h, mode="spline")
+    t_c = sample_series(temps_c, h, mode="spline", next_val=_next_num("temp_c"))
+    f_c = sample_series(feels_c, h, mode="spline", next_val=_next_num("feels_like_c"))
+    d_c = sample_series(dews_c, h, mode="spline", next_val=_next_num("dew_point_c"))
     if metrics.unit == "F":
         t_disp = round(_c_to_f(t_c))
         f_disp = round(_c_to_f(f_c))
@@ -718,12 +908,13 @@ def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]
         elif metrics.metric == "humidity" and metrics.sub_mode == "dew":
             d_disp = int(round(cur_val))
 
-    press_hpa = round(sample_series(presss, h, mode="spline"), 1)
+    next_press = _next_num("pressure_hpa")
+    press_hpa = round(sample_series(presss, h, mode="spline", next_val=next_press), 1)
     if h >= 1.5:
-        press_ref = sample_series(presss, max(0.0, h - 3.0), mode="spline")
+        press_ref = sample_series(presss, max(0.0, h - 3.0), mode="spline", next_val=next_press)
         press_delta = round(press_hpa - press_ref, 1)
     else:
-        press_ref = sample_series(presss, min(23.0, h + 3.0), mode="spline")
+        press_ref = sample_series(presss, min(MAX_SCRUB_HOUR, h + 3.0), mode="spline", next_val=next_press)
         press_delta = round(press_ref - press_hpa, 1)
 
     us_aqi_v: int | None = None
@@ -742,16 +933,12 @@ def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]
     us_aqi_co_v: int | None = None
     if has_aqi:
         def _interp_opt_flt(attr: str) -> float | None:
-            if not any(getattr(p, attr, None) is not None for p in pts):
-                return None
-            seq = [float(getattr(p, attr) or 0.0) for p in pts]
-            return max(0.0, round(sample_series(seq, h, min_val=0.0, mode="pchip"), 1))
+            val = _sample_optional_series(pts, attr, h, next_pt=next_pt)
+            return None if val is None else max(0.0, round(val, 1))
 
         def _interp_opt_int(attr: str) -> int | None:
-            if not any(getattr(p, attr, None) is not None for p in pts):
-                return None
-            seq = [float(getattr(p, attr) or 0.0) for p in pts]
-            return max(0, int(round(sample_series(seq, h, min_val=0.0, mode="pchip"))))
+            val = _sample_optional_series(pts, attr, h, next_pt=next_pt)
+            return None if val is None else max(0, int(round(val)))
 
         us_aqi_v = _interp_opt_int("us_aqi")
         eu_aqi_v = _interp_opt_int("eu_aqi")
@@ -768,24 +955,33 @@ def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]
         us_aqi_so2_v = _interp_opt_int("us_aqi_so2")
         us_aqi_co_v = _interp_opt_int("us_aqi_co")
 
+    pt_is_day = bool(getattr(nearest, "is_day", True)) and nearest.icon not in ("moon", "partly_night")
+    if lang is not None:
+        desc_out = weather_desc_for_lang(nearest.weather_code, nearest.desc, lang=lang, is_day=pt_is_day)
+    elif (not pt_is_day) and (nearest.desc or "").strip() == "Nắng nhẹ":
+        desc_out = weather_desc_for_lang(nearest.weather_code, nearest.desc, lang="vi", is_day=False)
+    else:
+        desc_out = nearest.desc
+
     return {
-        "hour_f": h,
-        "time_str": _format_hour_label(h, metrics.now_hour),
+        "hour_f": h_label,
+        "time_str": _format_hour_label(h_label, now_h),
         "is_now": is_at_now,
-        "x": metrics.hour_to_x(h),
-        "y": metrics.value_to_y(curve_val),
+        "is_day": pt_is_day,
+        "x": metrics.hour_to_x(h_label),
+        "y": scrubber_y,
         "value": cur_val,
         "temp_display": t_disp,
         "feels_display": f_disp,
         "dew_point_display": d_disp,
-        "rain_prob": int(round(sample_series(rains_prob, h, 0.0, 100.0, mode="pchip"))),
-        "rain_mm": round(sample_series(rains_mm, h, 0.0, mode="pchip"), 1),
-        "wind_kmh": int(round(sample_series(winds, h, 0.0, mode="pchip"))),
-        "wind_gust_kmh": int(round(sample_series(gusts, h, 0.0, mode="pchip"))),
+        "rain_prob": int(round(sample_series(rains_prob, h, 0.0, 100.0, mode="pchip", next_val=_next_num("rain_prob")))),
+        "rain_mm": round(sample_series(rains_mm, h, 0.0, mode="pchip", next_val=_next_num("rain_mm")), 1),
+        "wind_kmh": int(round(sample_series(winds, h, 0.0, mode="pchip", next_val=_next_num("wind_kmh")))),
+        "wind_gust_kmh": int(round(sample_series(gusts, h, 0.0, mode="pchip", next_val=_next_num("wind_gust_kmh")))),
         "wind_dir_deg": nearest.wind_dir_deg,
-        "humidity": int(round(sample_series(hums, h, 0.0, 100.0, mode="pchip"))),
-        "uv_index": round(sample_series(uvs, h, 0.0, mode="pchip"), 1),
-        "visibility_km": round(sample_series(viss, h, 0.0, mode="pchip"), 1),
+        "humidity": int(round(sample_series(hums, h, 0.0, 100.0, mode="pchip", next_val=_next_num("humidity")))),
+        "uv_index": round(sample_series(uvs, h, 0.0, mode="pchip", next_val=_next_num("uv_index")), 1),
+        "visibility_km": round(sample_series(viss, h, 0.0, mode="pchip", next_val=_next_num("visibility_km")), 1),
         "pressure_hpa": press_hpa,
         "pressure_mmhg": round(press_hpa * 0.750062, 1),
         "pressure_inhg": round(press_hpa * 0.02953, 2),
@@ -807,7 +1003,7 @@ def sample_point_at_hour(metrics: ChartMetrics, hour_f: float) -> dict[str, Any]
         "us_aqi_co": us_aqi_co_v,
         "icon": nearest.icon,
         "weather_code": nearest.weather_code,
-        "desc": nearest.desc,
+        "desc": desc_out,
     }
 
 
@@ -893,7 +1089,7 @@ def _compute_y_axis(values: list[float], metric: str, sub_mode: str, unit: str) 
         ticks = [round(y_min + i * step, 2) for i in range(n_st + 1)]
         return y_min, y_max, ticks
 
-    # Temperature: Apple Weather uses crisp 3° steps (°C) or 5°/10° steps (°F), including floor <= min
+    # Temperature: crisp 3° steps (°C) or 5°/10° steps (°F), including floor <= min
     step = 10.0 if unit == "F" else 3.0
     pad_lo = max(2.0 if unit == "C" else 4.0, (hi - lo) * 0.28)
     pad_hi = max(3.0 if unit == "C" else 6.0, (hi - lo) * 0.28)
@@ -954,7 +1150,12 @@ def uv_advice_for_value(uv: float, lang: str = "vi") -> tuple[str, str]:
     )
 
 
-def analyze_uv_harm_window(points: list[HourlyPoint], lang: str = "vi") -> dict[str, Any]:
+def analyze_uv_harm_window(
+    points: list[HourlyPoint],
+    lang: str = "vi",
+    *,
+    next_hour_0: HourlyPoint | None = None,
+) -> dict[str, Any]:
     """Detect daily peak UV and continuous time intervals where UV poses sun-damage risk (>=3 / >=6)."""
     if not points:
         sev, adv = uv_advice_for_value(0.0, lang=lang)
@@ -971,14 +1172,16 @@ def analyze_uv_harm_window(points: list[HourlyPoint], lang: str = "vi") -> dict[
         }
 
     uv_vals = [max(0.0, float(getattr(p, "uv_index", 0.0) or 0.0)) for p in points]
+    next_uv_raw = getattr(next_hour_0, "uv_index", None) if next_hour_0 is not None else None
+    next_uv = max(0.0, float(next_uv_raw)) if next_uv_raw is not None else None
     peak_v = -1.0
     peak_h = 12.0
     caut_pts: list[float] = []
     high_pts: list[float] = []
 
-    for k in range(93):
-        hf = k * 0.25
-        v = sample_series(uv_vals, hf, min_val=0.0, mode="pchip")
+    sample_hours = [k * 0.25 for k in range(96)] + [MAX_SCRUB_HOUR]
+    for hf in sample_hours:
+        v = sample_series(uv_vals, hf, min_val=0.0, mode="pchip", next_val=next_uv)
         if v > peak_v:
             peak_v = v
             peak_h = hf
@@ -993,7 +1196,7 @@ def analyze_uv_harm_window(points: list[HourlyPoint], lang: str = "vi") -> dict[
         s_h, e_h = hours_list[0], hours_list[-1]
         if e_h <= s_h:
             s_h = max(0.0, s_h - 0.25)
-            e_h = min(23.0, e_h + 0.25)
+            e_h = min(MAX_SCRUB_HOUR, e_h + 0.25)
         return (s_h, e_h)
 
     caution_range = _span(caut_pts)
@@ -1024,12 +1227,18 @@ def analyze_aqi_harm_window(
     points: list[HourlyPoint],
     sub_mode: str = "us_aqi",
     lang: str = "vi",
+    *,
+    next_hour_0: HourlyPoint | None = None,
 ) -> dict[str, Any]:
-    """Detect intervals where US AQI or PM2.5 poses health sensitivity risk."""
+    """Detect intervals where US AQI or PM2.5 poses health sensitivity risk.
+
+    Missing None values are never coerced to 0; when no valid values exist, peak_val is None.
+    """
     del lang  # reserved for future localization extensions
     if not points:
         return {
-            "peak_val": 0.0,
+            "has_data": False,
+            "peak_val": None,
             "caution_range": None,
             "high_range": None,
             "harm_range": None,
@@ -1037,10 +1246,12 @@ def analyze_aqi_harm_window(
             "window_str": "",
         }
     is_pm = sub_mode == "pm25"
-    has_data = any((getattr(p, "pm2_5", None) if is_pm else getattr(p, "us_aqi", None)) is not None for p in points)
-    if not has_data:
+    attr = "pm2_5" if is_pm else "us_aqi"
+    raw_vals = [getattr(p, attr, None) for p in points]
+    if all(v is None for v in raw_vals):
         return {
-            "peak_val": 0.0,
+            "has_data": False,
+            "peak_val": None,
             "caution_range": None,
             "high_range": None,
             "harm_range": None,
@@ -1048,19 +1259,26 @@ def analyze_aqi_harm_window(
             "window_str": "",
         }
 
-    vals = [
-        max(0.0, float((getattr(p, "pm2_5", None) if is_pm else getattr(p, "us_aqi", None)) or 0.0))
-        for p in points
-    ]
     caut_thr = 35.5 if is_pm else 101.0
     high_thr = 55.5 if is_pm else 151.0
 
+    next_raw = getattr(next_hour_0, attr, None) if next_hour_0 is not None else None
+    next_v = max(0.0, float(next_raw)) if next_raw is not None else None
+
+    all_present = all(v is not None for v in raw_vals)
+    full_vals = [max(0.0, float(v)) for v in raw_vals] if all_present else []
     peak_v = -1.0
     caut_pts: list[float] = []
     high_pts: list[float] = []
-    for k in range(93):
-        hf = k * 0.25
-        v = sample_series(vals, hf, min_val=0.0, mode="pchip")
+    sample_hours = [k * 0.25 for k in range(96)] + [MAX_SCRUB_HOUR]
+    for hf in sample_hours:
+        if all_present:
+            v = sample_series(full_vals, hf, min_val=0.0, mode="pchip", next_val=next_v)
+        else:
+            v_opt = _sample_optional_series(points, attr, hf, next_pt=next_hour_0)
+            if v_opt is None:
+                continue
+            v = v_opt
         if v > peak_v:
             peak_v = v
         if v >= caut_thr:
@@ -1074,16 +1292,27 @@ def analyze_aqi_harm_window(
         s_h, e_h = hs[0], hs[-1]
         if e_h <= s_h:
             s_h = max(0.0, s_h - 0.25)
-            e_h = min(23.0, e_h + 0.25)
+            e_h = min(MAX_SCRUB_HOUR, e_h + 0.25)
         return (s_h, e_h)
 
     caution_range = _span(caut_pts)
     high_range = _span(high_pts)
+    if peak_v < 0.0:
+        return {
+            "has_data": False,
+            "peak_val": None,
+            "caution_range": None,
+            "high_range": None,
+            "harm_range": None,
+            "is_high": False,
+            "window_str": "",
+        }
     peak_out = round(max(0.0, peak_v), 1 if is_pm else 0)
     is_high = peak_v >= high_thr
     harm_range = high_range if (is_high and high_range is not None) else caution_range
     win_str = f"{_format_hour_label(harm_range[0])}–{_format_hour_label(harm_range[1])}" if harm_range else ""
     return {
+        "has_data": True,
         "peak_val": peak_out,
         "caution_range": caution_range,
         "high_range": high_range,
@@ -1114,49 +1343,163 @@ _POLLUTANT_BPS: dict[str, tuple[tuple[float, float], ...]] = {
 }
 
 
+_CANONICAL_POLLUTANT_KEYS: tuple[str, ...] = ("pm2_5", "pm10", "o3", "no2", "so2", "co")
+
+
 def aqi_health_advisory(
-    us_aqi: float,
-    pollutants: dict[str, tuple[float | None, int | None]],
+    us_aqi: float | None,
+    pollutants: dict[str, tuple[float | None, int | None]] | None,
     *,
     lang: str = "vi",
     is_dragging: bool = False,
     time_str: str = "",
     harm_window_str: str = "",
+    aqi_source: str = "cams",
+    pollutants_source: str | None = None,
 ) -> dict[str, Any]:
-    """Build concise single-line AQI health warning and identify dominant pollutant(s)."""
+    """Build concise AQI health warning, Top 3 pollutants, and full 6-pollutant table.
+
+    Strictly separates WAQI station AQI from CAMS pollutant concentrations: when
+    aqi_source and pollutants_source differ, pollutants are never ranked or used to
+    infer culprits for the AQI value (`top_pollutants` and `dominant_keys` are empty,
+    while `all_pollutants` keeps all 6 entries tagged with `source` and `rank=None`).
+    Missing None values are never coerced to 0.
+    """
     is_en = (lang or "vi").strip().lower() == "en"
+    src_aqi = (aqi_source or "cams").strip().lower()
+    src_pol = (pollutants_source if pollutants_source is not None else src_aqi).strip().lower()
+
     names = {
         "pm2_5": ("Fine dust PM2.5", "PM2.5") if is_en else ("Bụi mịn PM2.5", "PM2.5"),
         "pm10": ("Coarse dust PM10", "PM10") if is_en else ("Bụi PM10", "PM10"),
-        "no2": ("NO₂ gas", "NO₂") if is_en else ("Khí NO₂", "NO₂"),
         "o3": ("Ozone O₃", "O₃") if is_en else ("Khí O₃ (Ozone)", "O₃"),
+        "no2": ("NO₂ gas", "NO₂") if is_en else ("Khí NO₂", "NO₂"),
         "so2": ("SO₂ gas", "SO₂") if is_en else ("Khí SO₂", "SO₂"),
         "co": ("CO gas", "CO") if is_en else ("Khí CO", "CO"),
     }
 
-    def _fmt_conc(key: str, val: float | None) -> str:
-        if val is None:
-            return "--"
+    def _unit_and_conc(key: str, val: float | None) -> tuple[float | None, str, str, str]:
+        if val is None or isinstance(val, bool):
+            return (None, "--", "--", "µg/m³")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return (None, "--", "--", "µg/m³")
+        if not math.isfinite(fv) or fv < 0.0:
+            return (None, "--", "--", "µg/m³")
+        if key == "co" and fv >= 1000.0:
+            num_s = f"{fv / 1000.0:.2f}"
+            return (fv, f"{num_s} mg/m³", num_s, "mg/m³")
         if key == "co":
-            return f"{val / 1000.0:.2f} mg/m³" if val >= 1000.0 else f"{val:.0f} µg/m³"
-        return f"{val:.1f} µg/m³" if val < 100.0 else f"{val:.0f} µg/m³"
+            num_s = f"{fv:.0f}"
+            return (fv, f"{num_s} µg/m³", num_s, "µg/m³")
+        num_s = f"{fv:.1f}" if fv < 100.0 else f"{fv:.0f}"
+        return (fv, f"{num_s} µg/m³", num_s, "µg/m³")
 
-    ranked: list[tuple[float, str, str, str, str, int]] = []
-    for key in ("pm2_5", "pm10", "no2", "o3", "so2", "co"):
-        conc, sub_aqi = pollutants.get(key, (None, None))
-        if conc is None and sub_aqi is None:
-            continue
-        if sub_aqi is not None:
-            eff_aqi = max(0.0, float(sub_aqi))
-        elif conc is not None:
-            eff_aqi = _pm25_to_eff_aqi(conc) if key == "pm2_5" else _interp_breakpoints(conc, _POLLUTANT_BPS[key])
+    def _build_all_pollutants(rank_enabled: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build (ranked_available_entries, all_6_entries) without coercing None to 0."""
+        entries: list[dict[str, Any]] = []
+        for idx, key in enumerate(_CANONICAL_POLLUTANT_KEYS):
+            raw_pair = pollutants.get(key, (None, None)) if pollutants else (None, None)
+            raw_conc, raw_sub = raw_pair
+            conc_val, conc_str, num_str, unit_s = _unit_and_conc(key, raw_conc)
+            sub_val: int | None = None
+            eff_sort: float | None = None
+            if raw_sub is not None and not isinstance(raw_sub, bool):
+                try:
+                    sub_f = float(raw_sub)
+                    if math.isfinite(sub_f) and sub_f >= 0.0:
+                        eff_sort = sub_f
+                        sub_val = int(round(sub_f))
+                except (TypeError, ValueError):
+                    sub_val = None
+            if eff_sort is None and conc_val is not None:
+                eff_est = _pm25_to_eff_aqi(conc_val) if key == "pm2_5" else _interp_breakpoints(conc_val, _POLLUTANT_BPS[key])
+                eff_sort = max(0.0, float(eff_est))
+                sub_val = int(round(eff_sort))
+            full_n, short_n = names[key]
+            entries.append(
+                {
+                    "key": key,
+                    "full_name": full_n,
+                    "short_name": short_n,
+                    "conc_val": conc_val,
+                    "conc_str": conc_str,
+                    "_num_str": num_str,
+                    "unit": unit_s,
+                    "sub_aqi": sub_val,
+                    "is_top3": False,
+                    "rank": None,
+                    "source": src_pol if (conc_val is not None or sub_val is not None) else "",
+                    "_eff": eff_sort,
+                    "_has_conc": conc_val is not None,
+                    "_order": idx,
+                }
+            )
+        if rank_enabled:
+            available = [e for e in entries if e["_eff"] is not None]
+            missing = [e for e in entries if e["_eff"] is None]
+            available.sort(key=lambda e: (-float(e["_eff"]), not e["_has_conc"], e["_order"]))
+            for r_i, item in enumerate(available, start=1):
+                item["rank"] = r_i
+                item["is_top3"] = r_i <= 3
+            ordered = available + missing
         else:
-            continue
-        full_n, short_n = names[key]
-        ranked.append((eff_aqi, key, full_n, short_n, _fmt_conc(key, conc), int(round(eff_aqi))))
+            available = []
+            ordered = entries
 
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    v = float(us_aqi)
+        clean_all = [
+            {
+                "key": e["key"],
+                "full_name": e["full_name"],
+                "short_name": e["short_name"],
+                "conc_val": e["conc_val"],
+                "conc_str": e["conc_str"],
+                "unit": e["unit"],
+                "sub_aqi": e["sub_aqi"],
+                "is_top3": e["is_top3"],
+                "rank": e["rank"],
+                "source": e["source"],
+            }
+            for e in ordered
+        ]
+        return available, clean_all
+
+    def _nodata_response() -> dict[str, Any]:
+        _avail, all_p = _build_all_pollutants(rank_enabled=False)
+        return {
+            "severity": "nodata",
+            "is_harmful": False,
+            "banner_title": "ℹ No AQI data available" if is_en else "ℹ Chưa có dữ liệu AQI",
+            "culprits_line": (
+                "Pollutant breakdown unavailable"
+                if is_en
+                else "Chưa có dữ liệu chi tiết từng chất ô nhiễm"
+            ),
+            "dominant_keys": [],
+            "top_pollutants": [],
+            "all_pollutants": all_p,
+            "sources_mixed": False,
+        }
+
+    if us_aqi is None or isinstance(us_aqi, bool):
+        return _nodata_response()
+    try:
+        v = float(us_aqi)
+    except (TypeError, ValueError):
+        return _nodata_response()
+    if not math.isfinite(v) or v < 0.0:
+        return _nodata_response()
+
+    sources_mixed = bool(pollutants) and src_aqi != src_pol
+    ranked_entries, all_pollutants = _build_all_pollutants(rank_enabled=not sources_mixed)
+    top_entries = ranked_entries[:3] if not sources_mixed else []
+    top_pollutants: list[tuple[str, str, str, str, int]] = [
+        (e["key"], e["full_name"], e["short_name"], e["conc_str"], int(e["sub_aqi"]))
+        for e in top_entries
+    ]
+    dom_keys: list[str] = [e["key"] for e in top_entries]
+
     if v >= 301.0:
         sev = "hazardous"
         base_msg = (
@@ -1211,47 +1554,83 @@ def aqi_health_advisory(
     else:
         banner_title = base_msg
 
+    def _fmt_inline_top3(items: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        base_unit: str | None = None
+        for idx_t, it in enumerate(items):
+            s_name = it["short_name"]
+            c_str = it["conc_str"]
+            n_str = it["_num_str"]
+            u_str = it["unit"]
+            if c_str == "--":
+                val_part = f"AQI {it['sub_aqi']}" if it["sub_aqi"] is not None else "--"
+            elif idx_t == 0:
+                base_unit = u_str
+                val_part = c_str
+            elif base_unit is not None and u_str == base_unit:
+                val_part = n_str
+            else:
+                val_part = c_str
+            parts.append(f"{s_name} ({val_part})")
+        return " · ".join(parts)
+
     is_harmful = v >= 101.0
-    dom_keys: list[str] = []
-    if is_harmful:
-        harmful = [r for r in ranked if r[0] >= 101.0] or (ranked[:1] if ranked else [])
-        dom_keys = [r[1] for r in harmful]
-        if len(harmful) == 1:
-            _, _, full_n, _, val_s, sub_v = harmful[0]
+    if sources_mixed:
+        if src_aqi == "waqi" and src_pol == "cams":
             culprits_line = (
-                f"Main cause: {full_n} ({val_s} · AQI {sub_v})"
+                "WAQI station AQI · CAMS pollutants kept separate"
                 if is_en
-                else f"Tác nhân chính: {full_n} ({val_s} · AQI {sub_v})"
-            )
-        elif len(harmful) >= 2:
-            s1, v1 = harmful[0][3], harmful[0][4]
-            s2, v2 = harmful[1][3], harmful[1][4]
-            extra = f" +{len(harmful) - 2}" if len(harmful) > 2 else ""
-            culprits_line = (
-                f"Main causes: {s1} ({v1}), {s2} ({v2}){extra}"
-                if is_en
-                else f"Tác nhân chính: {s1} ({v1}), {s2} ({v2}){extra}"
+                else "AQI trạm WAQI · không gộp tác nhân từ mô hình CAMS"
             )
         else:
             culprits_line = (
-                "Detailed pollutant breakdown unavailable"
+                "AQI and pollutant sources differ · kept separate"
                 if is_en
-                else "Chưa có chi tiết nồng độ từng chất ô nhiễm"
+                else "Nguồn AQI và tác nhân khác nhau · không gộp suy luận"
+            )
+    elif not top_entries:
+        culprits_line = (
+            "Pollutant breakdown not provided by WAQI"
+            if (is_en and src_aqi == "waqi")
+            else (
+                "Không có chi tiết từng chất từ nguồn WAQI"
+                if src_aqi == "waqi"
+                else (
+                    "Detailed pollutant breakdown unavailable"
+                    if is_en
+                    else "Chưa có chi tiết nồng độ từng chất ô nhiễm"
+                )
+            )
+        )
+    elif is_harmful:
+        if len(top_entries) == 1:
+            it0 = top_entries[0]
+            culprits_line = (
+                f"Main cause: {it0['full_name']} ({it0['conc_str']} · AQI {it0['sub_aqi']})"
+                if is_en
+                else f"Tác nhân chính: {it0['full_name']} ({it0['conc_str']} · AQI {it0['sub_aqi']})"
+            )
+        else:
+            joined = _fmt_inline_top3(top_entries)
+            culprits_line = (
+                f"Main causes: {joined}"
+                if is_en
+                else f"Tác nhân chính: {joined}"
             )
     else:
-        if ranked:
-            _, top_k, full_n, _, val_s, _ = ranked[0]
-            dom_keys = [top_k]
+        if len(top_entries) == 1:
+            it0 = top_entries[0]
             culprits_line = (
-                f"Top pollutant: {full_n} ({val_s})"
+                f"Top pollutant: {it0['full_name']} ({it0['conc_str']})"
                 if is_en
-                else f"Tác nhân trội nhất: {full_n} ({val_s})"
+                else f"Tác nhân trội nhất: {it0['full_name']} ({it0['conc_str']})"
             )
         else:
+            joined = _fmt_inline_top3(top_entries)
             culprits_line = (
-                "Detailed pollutant breakdown unavailable"
+                f"Top {len(top_entries)} pollutants: {joined}"
                 if is_en
-                else "Chưa có chi tiết nồng độ từng chất ô nhiễm"
+                else f"Top {len(top_entries)} tác nhân: {joined}"
             )
 
     return {
@@ -1260,7 +1639,74 @@ def aqi_health_advisory(
         "banner_title": banner_title,
         "culprits_line": culprits_line,
         "dominant_keys": dom_keys,
+        "top_pollutants": top_pollutants,
+        "all_pollutants": all_pollutants,
+        "sources_mixed": sources_mixed,
     }
+
+
+def _arc_points_through(
+    cx: float,
+    cy: float,
+    rad: float,
+    a_start: float,
+    a_end: float,
+    through_ang: float,
+    steps: int = 20,
+) -> list[tuple[float, float]]:
+    """Sample a circular arc from a_start to a_end passing through through_ang."""
+    two_pi = 2.0 * math.pi
+    s_ang = a_start % two_pi
+    e_ang = a_end % two_pi
+    m_ang = through_ang % two_pi
+    ccw_span = (e_ang - s_ang) % two_pi
+    m_ccw = (m_ang - s_ang) % two_pi
+    if m_ccw <= ccw_span:
+        return [
+            (cx + math.cos(s_ang + ccw_span * i / steps) * rad, cy + math.sin(s_ang + ccw_span * i / steps) * rad)
+            for i in range(steps + 1)
+        ]
+    cw_span = (s_ang - e_ang) % two_pi
+    return [
+        (cx + math.cos(s_ang - cw_span * i / steps) * rad, cy + math.sin(s_ang - cw_span * i / steps) * rad)
+        for i in range(steps + 1)
+    ]
+
+
+def _crescent_polygon(mx: float, my: float, mr: float, alpha: float = -0.58) -> list[tuple[float, float]]:
+    """Exact two-circle crescent polygon (safe on opaque backgrounds without alpha punching)."""
+    r1 = float(mr)
+    r2 = r1 * 0.85
+    d = r1 * 0.56
+    ux, uy = math.cos(alpha), math.sin(alpha)
+    px, py = -uy, ux
+    cx2, cy2 = mx + ux * d, my + uy * d
+    a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+    h = math.sqrt(max(0.0, r1 * r1 - a * a))
+    bx, by = mx + ux * a, my + uy * a
+    p1x, p1y = bx + px * h, by + py * h
+    p2x, p2y = bx - px * h, by - py * h
+
+    t1 = math.atan2(p1y - my, p1x - mx)
+    t2 = math.atan2(p2y - my, p2x - mx)
+    q1 = math.atan2(p1y - cy2, p1x - cx2)
+    q2 = math.atan2(p2y - cy2, p2x - cx2)
+    far_dir = alpha + math.pi
+
+    outer = _arc_points_through(mx, my, r1, t1, t2, far_dir, steps=22)
+    inner = _arc_points_through(cx2, cy2, r2, q2, q1, far_dir, steps=18)
+    return outer + inner[1:-1]
+
+
+def _accent_colors_for_style(
+    style: str,
+    dimmed: bool,
+    accent_rgb: tuple[int, int, int] | None,
+) -> tuple[str, ...]:
+    if dimmed or accent_rgb is None or _norm_style(style) != "sans":
+        return ()
+    hex_c = f"#{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}"
+    return (hex_c, "", hex_c, hex_c)
 
 
 def _draw_mini_wx_icon(
@@ -1271,97 +1717,49 @@ def _draw_mini_wx_icon(
     dimmed: bool,
     is_dark: bool,
     s: int,
-    style: str = "macos",
+    style: str = "aqua",
     accent_rgb: tuple[int, int, int] | None = None,
+    target: Image.Image | None = None,
 ) -> None:
+    tgt = target if target is not None else getattr(draw, "_image", None)
+    if tgt is None:
+        return
     st = _norm_style(style)
-    if st == "sans":
-        if is_dark:
-            cloud_col = (140, 142, 136, 220) if dimmed else (232, 232, 226, 255)
-            sun_col = (176, 86, 78, 215) if dimmed else (accent_rgb or (201, 59, 50)) + (255,)
-            rain_col = sun_col
-        else:
-            cloud_col = (148, 148, 142, 220) if dimmed else (36, 36, 34, 255)
-            sun_col = (165, 68, 60, 215) if dimmed else (accent_rgb or (189, 38, 30)) + (255,)
-            rain_col = sun_col
-    elif st in ("serif", "botanical"):
-        if is_dark:
-            cloud_col = (138, 148, 162, 220) if dimmed else (232, 238, 244, 255)
-            sun_col = (196, 152, 72, 215) if dimmed else (240, 184, 72, 255)
-            rain_col = (84, 148, 194, 210) if dimmed else (106, 178, 224, 255)
-        else:
-            cloud_col = (136, 148, 162, 225) if dimmed else (68, 86, 104, 255)
-            sun_col = (192, 128, 44, 215) if dimmed else (206, 122, 32, 255)
-            rain_col = (72, 128, 176, 215) if dimmed else (43, 110, 144, 255)
-    elif is_dark:
-        cloud_col = (145, 150, 160, 230) if dimmed else (245, 247, 250, 255)
-        sun_col = (198, 164, 72, 220) if dimmed else (255, 204, 48, 255)
-        rain_col = (84, 156, 214, 210) if dimmed else (78, 184, 250, 255)
-    else:
-        cloud_col = (148, 158, 172, 235) if dimmed else (86, 102, 122, 255)
-        sun_col = (212, 156, 48, 220) if dimmed else (242, 158, 18, 255)
-        rain_col = (74, 145, 212, 220) if dimmed else (37, 136, 245, 255)
-
-    def _draw_cloud(ox: float, oy: float, r_base: float) -> None:
-        draw.ellipse((ox - r_base * 0.9, oy - r_base * 0.35, ox + r_base * 0.05, oy + r_base * 0.55), fill=cloud_col)
-        draw.ellipse((ox - r_base * 0.45, oy - r_base * 0.85, ox + r_base * 0.5, oy + r_base * 0.25), fill=cloud_col)
-        draw.ellipse((ox + r_base * 0.05, oy - r_base * 0.42, ox + r_base * 0.95, oy + r_base * 0.55), fill=cloud_col)
-        draw.rounded_rectangle(
-            (ox - r_base * 0.85, oy + r_base * 0.02, ox + r_base * 0.9, oy + r_base * 0.56),
-            radius=max(1, int(round(r_base * 0.26))),
-            fill=cloud_col,
-        )
-
-    r = 6.2 * s
-    if kind == "sun":
-        sr = 3.8 * s
-        draw.ellipse((cx - sr, cy - sr, cx + sr, cy + sr), fill=sun_col)
-        for k in range(8):
-            ang = k * math.pi / 4.0
-            x0, y0 = cx + math.cos(ang) * (sr + 1.4 * s), cy + math.sin(ang) * (sr + 1.4 * s)
-            x1, y1 = cx + math.cos(ang) * (sr + 3.1 * s), cy + math.sin(ang) * (sr + 3.1 * s)
-            draw.line((x0, y0, x1, y1), fill=sun_col, width=max(1, int(round(1.3 * s))))
-    elif kind == "partly":
-        sr = 3.2 * s
-        sx, sy = cx + 2.8 * s, cy - 2.3 * s
-        draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=sun_col)
-        _draw_cloud(cx - 0.8 * s, cy + 1.1 * s, r * 0.92)
-    elif kind in ("rain", "storm"):
-        _draw_cloud(cx, cy - 1.2 * s, r * 0.92)
-        for dx in (-3.2 * s, 0.0, 3.2 * s):
-            draw.line(
-                (cx + dx, cy + 3.4 * s, cx + dx - 1.0 * s, cy + 6.4 * s),
-                fill=rain_col,
-                width=max(1, int(round(1.4 * s))),
-            )
-    else:
-        _draw_cloud(cx, cy, r)
+    ic_px = max(8, int(round(16.0 * max(1, s))))
+    colors = _accent_colors_for_style(st, dimmed, accent_rgb)
+    ic = render_weather_icon_rgba(
+        kind,
+        size_px=ic_px,
+        style=st,
+        is_dark=is_dark,
+        colors=colors,
+        dimmed=dimmed,
+    )
+    ix = int(round(cx - ic_px * 0.5))
+    iy = int(round(cy - ic_px * 0.5))
+    composite_icon(tgt, ic, ix, iy)
 
 
 def render_hero_weather_icon(
     icon_kind: str,
     size: int = 34,
     is_dark: bool = True,
-    style: str = "macos",
+    style: str = "aqua",
     accent_hex: str | None = None,
 ) -> Image.Image:
-    """Render crisp 2x anti-aliased hero icon next to the big current/scrubbed metric."""
-    s = 2
-    im = Image.new("RGBA", (size * s, size * s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
+    """Render crisp 6x anti-aliased hero icon via unified icon_renderer."""
+    st = _norm_style(style)
+    sz = max(1, int(size))
     acc_rgb = _hex_to_rgb(accent_hex) if accent_hex else None
-    _draw_mini_wx_icon(
-        d,
-        (size * s) / 2.0,
-        (size * s) / 2.0,
+    colors = _accent_colors_for_style(st, False, acc_rgb)
+    return render_weather_icon_rgba(
         icon_kind,
-        dimmed=False,
+        size_px=sz,
+        style=st,
         is_dark=is_dark,
-        s=int(round(s * (size / 22.0))),
-        style=style,
-        accent_rgb=acc_rgb,
-    )
-    return im.resize((size, size), Image.Resampling.LANCZOS)
+        colors=colors,
+        dimmed=False,
+    ).copy()
 
 
 def render_scrubber_dot(
@@ -1433,111 +1831,10 @@ def render_metric_icon(
     color_hex: str = "#FFFFFF",
     scale: int = 4,
 ) -> Image.Image:
-    """Render crisp 4x-supersampled outline/stroke icon for all 7 weather metrics."""
-    s = max(2, int(scale))
+    """Render crisp 6x anti-aliased metric icon via unified icon_renderer for all 8 metrics."""
+    del scale  # icon_renderer always supersamples at >= 6x with pre-multiplied alpha
     out_sz = max(12, int(size))
-    w = out_sz * s
-    im = Image.new("RGBA", (w, w), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    rgb = _hex_to_rgb(color_hex, fallback=(255, 255, 255))
-    col = (*rgb, 255)
-    u = w / 18.0
-    sw = max(2, int(round(1.45 * u)))
-
-    def _draw_droplet(target_im: Image.Image, cx_d: float, top_y: float, cy_b: float, rad_x: float) -> None:
-        layer = Image.new("RGBA", (w, w), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-        tip = (cx_d * u, top_y * u)
-        left_p = ((cx_d - rad_x * 0.94) * u, (cy_b - rad_x * 0.28) * u)
-        right_p = ((cx_d + rad_x * 0.94) * u, (cy_b - rad_x * 0.28) * u)
-        ld.polygon([tip, left_p, right_p], fill=col)
-        ld.ellipse(((cx_d - rad_x) * u, (cy_b - rad_x) * u, (cx_d + rad_x) * u, (cy_b + rad_x) * u), fill=col)
-        ins = max(0.95, rad_x - 1.35)
-        dy_ins = 1.45 * u
-        ld.polygon(
-            [
-                (cx_d * u, top_y * u + dy_ins * 1.45),
-                ((cx_d - ins * 0.92) * u, (cy_b - ins * 0.26) * u),
-                ((cx_d + ins * 0.92) * u, (cy_b - ins * 0.26) * u),
-            ],
-            fill=(0, 0, 0, 0),
-        )
-        ld.ellipse(((cx_d - ins) * u, (cy_b - ins) * u, (cx_d + ins) * u, (cy_b + ins) * u), fill=(0, 0, 0, 0))
-        target_im.alpha_composite(layer)
-
-    m = metric if metric in ("temp", "aqi", "uv", "wind", "rain", "humidity", "visibility", "pressure") else "temp"
-    if m == "temp":
-        # Back cloud puff + front crisp outline cloud
-        ld = ImageDraw.Draw(im)
-        # Back subtle puff outline (top-right)
-        ld.arc((8.0 * u, 3.0 * u, 14.5 * u, 9.5 * u), start=205, end=35, fill=col, width=max(1, int(round(1.25 * u))))
-        layer = Image.new("RGBA", (w, w), (0, 0, 0, 0))
-        cd = ImageDraw.Draw(layer)
-        cd.ellipse((3.2 * u, 7.2 * u, 9.0 * u, 13.8 * u), fill=col)
-        cd.ellipse((5.2 * u, 4.8 * u, 12.2 * u, 12.0 * u), fill=col)
-        cd.ellipse((9.6 * u, 7.5 * u, 14.8 * u, 13.8 * u), fill=col)
-        cd.rounded_rectangle((3.4 * u, 9.2 * u, 14.6 * u, 13.8 * u), radius=max(1, int(round(2.2 * u))), fill=col)
-        pad = 1.38 * u
-        cd.ellipse((3.2 * u + pad, 7.2 * u + pad, 9.0 * u - pad, 13.8 * u - pad), fill=(0, 0, 0, 0))
-        cd.ellipse((5.2 * u + pad, 4.8 * u + pad, 12.2 * u - pad, 12.0 * u - pad), fill=(0, 0, 0, 0))
-        cd.ellipse((9.6 * u + pad, 7.5 * u + pad, 14.8 * u - pad, 13.8 * u - pad), fill=(0, 0, 0, 0))
-        cd.rounded_rectangle((3.4 * u + pad, 9.2 * u + pad, 14.6 * u - pad, 13.8 * u - pad), radius=max(1, int(round(1.2 * u))), fill=(0, 0, 0, 0))
-        im.alpha_composite(layer)
-    elif m == "aqi":
-        cx, cy = 9.0 * u, 9.0 * u
-        r_dot = 1.65 * u
-        ring_r = 4.9 * u
-        d.ellipse((cx - r_dot, cy - r_dot, cx + r_dot, cy + r_dot), fill=col)
-        for k in range(6):
-            ang = math.radians(-90.0 + k * 60.0)
-            px_d = cx + math.cos(ang) * ring_r
-            py_d = cy + math.sin(ang) * ring_r
-            d.ellipse((px_d - r_dot, py_d - r_dot, px_d + r_dot, py_d + r_dot), fill=col)
-    elif m == "uv":
-        cx, cy = 9.0 * u, 9.0 * u
-        sr = 3.0 * u
-        d.ellipse((cx - sr, cy - sr, cx + sr, cy + sr), outline=col, width=sw)
-        for k in range(8):
-            ang = k * math.pi / 4.0
-            d.line(
-                (cx + math.cos(ang) * 4.6 * u, cy + math.sin(ang) * 4.6 * u, cx + math.cos(ang) * 6.9 * u, cy + math.sin(ang) * 6.9 * u),
-                fill=col,
-                width=sw,
-            )
-    elif m == "wind":
-        # Three crisp wind streamlines with rounded curls
-        d.line((2.5 * u, 6.0 * u, 11.8 * u, 6.0 * u), fill=col, width=sw)
-        d.arc((9.8 * u, 2.4 * u, 13.8 * u, 6.0 * u), start=220, end=95, fill=col, width=sw)
-        d.line((2.2 * u, 9.2 * u, 13.8 * u, 9.2 * u), fill=col, width=sw)
-        d.arc((11.8 * u, 5.6 * u, 15.8 * u, 9.2 * u), start=220, end=95, fill=col, width=sw)
-        d.line((3.5 * u, 12.4 * u, 11.6 * u, 12.4 * u), fill=col, width=sw)
-        d.arc((9.6 * u, 12.4 * u, 13.6 * u, 16.0 * u), start=265, end=140, fill=col, width=sw)
-    elif m == "rain":
-        _draw_droplet(im, 9.0, 2.4, 11.0, 4.4)
-    elif m == "humidity":
-        # 3 gentle air waves on the left + crisp outlined water droplet on right
-        w_sw = max(1, int(round(1.3 * u)))
-        for idx_y, xr in ((5.5, 8.6), (8.9, 7.6), (12.3, 6.8)):
-            d.line((2.3 * u, idx_y * u, xr * u, idx_y * u), fill=col, width=w_sw)
-        _draw_droplet(im, 12.4, 6.0, 12.0, 2.95)
-    elif m == "visibility":
-        d.arc((2.0 * u, 4.2 * u, 16.0 * u, 17.6 * u), start=212, end=328, fill=col, width=sw)
-        d.arc((2.0 * u, 0.4 * u, 16.0 * u, 13.8 * u), start=32, end=148, fill=col, width=sw)
-        d.ellipse((6.3 * u, 6.3 * u, 11.7 * u, 11.7 * u), outline=col, width=sw)
-        d.ellipse((7.9 * u, 7.9 * u, 10.1 * u, 10.1 * u), fill=col)
-    else:  # pressure
-        d.arc((2.6 * u, 2.6 * u, 15.4 * u, 15.4 * u), start=138, end=42, fill=col, width=sw)
-        for deg in (165, 215, 270, 325, 15):
-            rad = math.radians(deg)
-            d.line(
-                ((9.0 + math.cos(rad) * 4.5) * u, (9.0 + math.sin(rad) * 4.5) * u, (9.0 + math.cos(rad) * 5.7) * u, (9.0 + math.sin(rad) * 5.7) * u),
-                fill=col,
-                width=max(1, int(round(1.1 * u))),
-            )
-        d.line((9.0 * u, 9.0 * u, 12.0 * u, 6.2 * u), fill=col, width=sw)
-        d.ellipse((7.7 * u, 7.7 * u, 10.3 * u, 10.3 * u), fill=col)
-
-    return im.resize((out_sz, out_sz), Image.Resampling.LANCZOS)
+    return render_metric_icon_rgba(metric, size_px=out_sz, fg_color=color_hex).copy()
 
 
 def render_metric_selector_pill(
@@ -1586,7 +1883,7 @@ def render_weather_chart_base(
     height: int = 216,
     scale: int = 4,
     bg_hex: str | None = None,
-    style: str = "macos",
+    style: str = "aqua",
     accent_hex: str | None = None,
     ink_hex: str | None = None,
     muted_hex: str | None = None,
@@ -1608,14 +1905,32 @@ def render_weather_chart_base(
     is_en = (lang or "vi").strip().lower() == "en"
 
     pts = build_fallback_24h(fc)
+    next_hour_0: HourlyPoint | None = getattr(fc, "next_hour_0", None)
     aux_values: list[float] | None = None
+    has_data = True
+    has_partial_missing = False
+    raw_values: list[float | None] | None = None
+    norm_now_hour = (
+        _normalize_hour_for_label(now_hour)
+        if (now_hour is not None and math.isfinite(float(now_hour)))
+        else None
+    )
     if m_norm == "temp":
         sub = "feels" if sub_mode == "feels" else "actual"
         raw_vals = [p.feels_like_c if sub == "feels" else p.temp_c for p in pts]
         values = [_c_to_f(v) if u_norm == "F" else v for v in raw_vals]
     elif m_norm == "aqi":
         sub = "pm25" if sub_mode == "pm25" else "us_aqi"
-        values = [max(0.0, float((p.pm2_5 if sub == "pm25" else p.us_aqi) or 0.0)) for p in pts]
+        raw_values = [p.pm2_5 if sub == "pm25" else p.us_aqi for p in pts]
+        valid_vals = [max(0.0, float(v)) for v in raw_values if v is not None]
+        if not valid_vals:
+            has_data = False
+            values = []
+        elif len(valid_vals) == len(raw_values):
+            values = [max(0.0, float(v)) for v in raw_values]  # type: ignore[arg-type]
+        else:
+            has_partial_missing = True
+            values = valid_vals
     elif m_norm == "uv":
         sub = "uv"
         values = [float(p.uv_index) for p in pts]
@@ -1644,13 +1959,59 @@ def render_weather_chart_base(
         else:
             values = [float(p.pressure_hpa) for p in pts]
 
-    y_min, y_max, y_ticks = _compute_y_axis(values if aux_values is None else values + aux_values, m_norm, sub, u_norm)
+    next_curve_val = _metric_val_from_point(next_hour_0, m_norm, sub, u_norm)
+    next_aux_val = (
+        _metric_val_from_point(next_hour_0, "wind", "speed" if sub == "gust" else "gust", u_norm)
+        if m_norm == "wind"
+        else None
+    )
+    y_pool = list(values)
+    if aux_values is not None:
+        y_pool.extend(aux_values)
+    if next_curve_val is not None:
+        y_pool.append(next_curve_val)
+    if next_aux_val is not None:
+        y_pool.append(next_aux_val)
+    y_min, y_max, y_ticks = _compute_y_axis(y_pool, m_norm, sub, u_norm)
     use_smooth_spline = m_norm in ("temp", "pressure") or (m_norm == "humidity" and sub == "dew")
     curve_values = _smooth_temp_knots(values) if use_smooth_spline else list(values)
     curve_mode = "spline" if use_smooth_spline else "pchip"
 
+    # Dynamic typography scaling & measured Y-axis right_pad (bolder, clearer labels at any size)
+    ui_s = max(1.0, min(1.45, min(width / 430.0, height / 215.0)))
+    use_serif = st in ("serif", "botanical")
+    f_axis = _load_chart_font(int(round(11.0 * ui_s * s)), serif=False, weight="semibold")
+    f_badge = _load_chart_font(int(round(11.0 * ui_s * s)), bold=True, serif=use_serif)
+
+    def _fmt_y_tick(ti_idx: int, tv_val: float) -> str:
+        if m_norm == "temp" or (m_norm == "humidity" and sub == "dew"):
+            return f"{int(round(tv_val))}°"
+        if m_norm == "aqi":
+            return f"{int(round(tv_val))} µg/m³" if (sub == "pm25" and ti_idx == len(y_ticks) - 1) else f"{int(round(tv_val))}"
+        if m_norm == "uv":
+            return f"{int(round(tv_val))}"
+        if m_norm == "rain":
+            return f"{int(round(tv_val))}%" if sub == "prob" else f"{tv_val:g}mm"
+        if m_norm == "humidity":
+            return f"{int(round(tv_val))}%"
+        if m_norm == "visibility":
+            return f"{int(round(tv_val))} km" if ti_idx == len(y_ticks) - 1 else f"{int(round(tv_val))}"
+        if m_norm == "pressure":
+            if sub == "inhg":
+                return f"{tv_val:.1f} inHg" if ti_idx == len(y_ticks) - 1 else f"{tv_val:.1f}"
+            if sub == "mmhg":
+                return f"{int(round(tv_val))} mmHg" if ti_idx == len(y_ticks) - 1 else f"{int(round(tv_val))}"
+            return f"{int(round(tv_val))} hPa" if ti_idx == len(y_ticks) - 1 else f"{int(round(tv_val))}"
+        return f"{int(round(tv_val))} km/h" if ti_idx == len(y_ticks) - 1 else f"{int(round(tv_val))}"
+
+    y_tick_labels = [_fmt_y_tick(ti, tv) for ti, tv in enumerate(y_ticks)]
+    max_tick_w_logical = max(
+        ((draw.textbbox((0, 0), lb, font=f_axis)[2] - draw.textbbox((0, 0), lb, font=f_axis)[0]) / float(s))
+        for lb in y_tick_labels
+    ) if y_tick_labels else 28.0
+
     # Plot coordinates (in logical pixels, scaled cleanly by `s`)
-    right_pad = (
+    base_right_pad = (
         64
         if (m_norm == "pressure" and sub == "mmhg")
         else (
@@ -1671,11 +2032,13 @@ def render_weather_chart_base(
             )
         )
     )
+    right_pad = int(round(max(base_right_pad * ui_s, max_tick_w_logical + 14.0)))
     plot_x1 = 14.0
     plot_x2 = float(width - right_pad)
-    icon_band_y = 14.0
-    plot_y1 = 30.0
-    plot_y2 = float(height - 26)
+    ic_sz = int(round(15.0 * ui_s))
+    icon_band_y = float(round(14.0 * ui_s))
+    plot_y1 = float(round(30.0 * ui_s))
+    plot_y2 = float(height - int(round(27.0 * ui_s)))
 
     metrics = ChartMetrics(
         width=width,
@@ -1691,55 +2054,34 @@ def render_weather_chart_base(
         unit=u_norm,
         points=pts,
         values=values,
-        now_hour=now_hour,
+        now_hour=norm_now_hour,
         aux_values=aux_values,
         current_override=current_override,
         curve_values=curve_values,
         curve_mode=curve_mode,
+        has_data=has_data,
+        raw_values=raw_values,
+        next_hour_0=next_hour_0,
     )
 
-    use_serif = st in ("serif", "botanical")
-    f_axis = _load_chart_font(10 * s, bold=False, serif=False)
-    f_badge = _load_chart_font(10 * s, bold=True, serif=use_serif)
     grid_a = 40 if st == "sans" else 28
-    grid_col = (*ink_rgb, grid_a) if not is_dark else (*ink_rgb, 26)
-    dash_col = (*ink_rgb, 56 if st == "sans" else 38) if not is_dark else (*ink_rgb, 42)
-    axis_txt_col = (*muted_rgb, 255)
-    dim_txt_col = (*_lerp_rgb(muted_rgb, bg_rgb, 0.35), 220)
+    grid_col = (*ink_rgb, grid_a) if not is_dark else (*ink_rgb, 28)
+    dash_col = (*ink_rgb, 56 if st == "sans" else 38) if not is_dark else (*ink_rgb, 44)
+    axis_txt_col = (*_lerp_rgb(muted_rgb, ink_rgb, 0.35), 255)
+    dim_txt_col = (*_lerp_rgb(muted_rgb, bg_rgb, 0.25), 235)
 
     # Top horizontal boundary line above icon strip (plot_y1 already has top horizontal gridline)
     draw.line((plot_x1 * s, 2 * s, plot_x2 * s, 2 * s), fill=grid_col, width=s)
 
     # Horizontal gridlines + right Y-axis tick labels
-    for ti, tv in enumerate(y_ticks):
+    for tv, lbl in zip(y_ticks, y_tick_labels):
         yp = metrics.value_to_y(tv) * s
         draw.line((plot_x1 * s, yp, plot_x2 * s, yp), fill=grid_col, width=s)
-        if m_norm == "temp" or (m_norm == "humidity" and sub == "dew"):
-            lbl = f"{int(round(tv))}°"
-        elif m_norm == "aqi":
-            lbl = f"{int(round(tv))} µg/m³" if (sub == "pm25" and ti == len(y_ticks) - 1) else f"{int(round(tv))}"
-        elif m_norm == "uv":
-            lbl = f"{int(round(tv))}"
-        elif m_norm == "rain":
-            lbl = f"{int(round(tv))}%" if sub == "prob" else f"{tv:g}mm"
-        elif m_norm == "humidity":
-            lbl = f"{int(round(tv))}%"
-        elif m_norm == "visibility":
-            lbl = f"{int(round(tv))} km" if ti == len(y_ticks) - 1 else f"{int(round(tv))}"
-        elif m_norm == "pressure":
-            if sub == "inhg":
-                lbl = f"{tv:.1f} inHg" if ti == len(y_ticks) - 1 else f"{tv:.1f}"
-            elif sub == "mmhg":
-                lbl = f"{int(round(tv))} mmHg" if ti == len(y_ticks) - 1 else f"{int(round(tv))}"
-            else:
-                lbl = f"{int(round(tv))} hPa" if ti == len(y_ticks) - 1 else f"{int(round(tv))}"
-        else:
-            lbl = f"{int(round(tv))} km/h" if ti == len(y_ticks) - 1 else f"{int(round(tv))}"
         tb = draw.textbbox((0, 0), lbl, font=f_axis)
         th_px = tb[3] - tb[1]
         draw.text(((plot_x2 + 6) * s, yp - th_px / 2.0 - tb[1]), lbl, font=f_axis, fill=axis_txt_col)
 
-    # Vertical dotted hour gridlines (00, 06, 12, 18, and right boundary 23)
+    # Vertical dotted hour gridlines (00, 06, 12, 18, and right boundary 23:59)
     for hr_mark in (0, 6, 12, 18):
         xm = metrics.hour_to_x(float(hr_mark)) * s
         yy = plot_y1 * s
@@ -1747,7 +2089,7 @@ def render_weather_chart_base(
         while yy < y_end:
             draw.line((xm, yy, xm, min(y_end, yy + 2 * s)), fill=dash_col, width=s)
             yy += 5 * s
-        is_past_lbl = now_hour is not None and hr_mark < now_hour
+        is_past_lbl = norm_now_hour is not None and hr_mark < norm_now_hour
         if is_en:
             h_lbl = "12AM" if hr_mark == 0 else ("6AM" if hr_mark == 6 else ("12PM" if hr_mark == 12 else "6PM"))
         else:
@@ -1755,12 +2097,113 @@ def render_weather_chart_base(
         draw.text((xm + 3 * s, (plot_y2 + 5) * s), h_lbl, font=f_axis, fill=dim_txt_col if is_past_lbl else axis_txt_col)
     draw.line((plot_x2 * s, 2 * s, plot_x2 * s, plot_y2 * s), fill=grid_col, width=s)
 
-    # 12 mini hourly weather icons evenly across 0..22
-    for hr_i in range(0, 24, 2):
-        pt = pts[min(23, hr_i)]
-        ix = metrics.hour_to_x(float(hr_i) + 0.5 if hr_i < 22 else 22.4) * s
-        is_dim = now_hour is not None and (hr_i + 0.8) < now_hour
-        _draw_mini_wx_icon(draw, ix, icon_band_y * s, pt.icon, dimmed=is_dim, is_dark=is_dark, s=s, style=st, accent_rgb=acc_rgb)
+    def _composite_strip_icons(canvas: Image.Image) -> None:
+        # 12 mini hourly weather icons evenly positioned cleanly inside [plot_x1, plot_x2]
+        half_ic = ic_sz * 0.5 + 1.0
+        for hr_i in range(0, 24, 2):
+            pt = pts[min(23, hr_i)]
+            raw_ix = metrics.hour_to_x(float(hr_i) + 1.0)
+            clamped_ix = max(plot_x1 + half_ic, min(plot_x2 - half_ic, raw_ix))
+            is_dim = norm_now_hour is not None and (hr_i + 0.8) < norm_now_hour
+            ic_colors = _accent_colors_for_style(st, is_dim, acc_rgb)
+            ic_rgba = render_weather_icon_rgba(
+                pt.icon,
+                size_px=ic_sz,
+                style=st,
+                is_dark=is_dark,
+                colors=ic_colors,
+                dimmed=is_dim,
+            )
+            composite_icon(
+                canvas,
+                ic_rgba,
+                int(round(clamped_ix - ic_sz * 0.5)),
+                int(round(icon_band_y - ic_sz * 0.5)),
+            )
+
+    if not has_data:
+        if norm_now_hour is not None:
+            nx = metrics.hour_to_x(norm_now_hour) * s
+            draw.line((nx, 2 * s, nx, (plot_y2 + 4) * s), fill=(*ink_rgb, 48), width=s)
+        empty_msg = (
+            ("No AQI data" if is_en else "Chưa có dữ liệu AQI")
+            if m_norm == "aqi"
+            else ("No data" if is_en else "Chưa có dữ liệu")
+        )
+        f_empty = _load_chart_font(12 * s, bold=False, serif=use_serif)
+        eb = draw.textbbox((0, 0), empty_msg, font=f_empty)
+        ew, eh = eb[2] - eb[0], eb[3] - eb[1]
+        ex = ((plot_x1 + plot_x2) * 0.5) * s - ew * 0.5 - eb[0]
+        ey = ((plot_y1 + plot_y2) * 0.5) * s - eh * 0.5 - eb[1]
+        draw.text((ex, ey), empty_msg, font=f_empty, fill=axis_txt_col)
+        out_img = img.resize((width, height), Image.Resampling.LANCZOS) if s > 1 else img
+        _composite_strip_icons(out_img)
+        return out_img, metrics
+
+    if has_partial_missing and raw_values is not None:
+        # Honest rendering for partial AQI series: draw only valid contiguous segments, never fill gaps with 0.
+        stroke_w = max(2, int(round(2.7 * s)))
+        segs: list[list[tuple[float, float, float]]] = []
+        cur_seg: list[tuple[float, float, float]] = []
+        for idx_r, rv in enumerate(raw_values):
+            if rv is None:
+                if cur_seg:
+                    segs.append(cur_seg)
+                    cur_seg = []
+                continue
+            val_r = max(0.0, float(rv))
+            cur_seg.append((float(idx_r), metrics.hour_to_x(float(idx_r)) * s, val_r))
+        if cur_seg:
+            if len(raw_values) == 24 and raw_values[23] is not None:
+                end_v = (
+                    float(raw_values[23]) * (1.0 - 59.0 / 60.0) + float(next_curve_val) * (59.0 / 60.0)
+                    if next_curve_val is not None
+                    else float(raw_values[23])
+                )
+                cur_seg.append((MAX_SCRUB_HOUR, metrics.hour_to_x(MAX_SCRUB_HOUR) * s, max(0.0, end_v)))
+            segs.append(cur_seg)
+        for seg in segs:
+            if len(seg) == 1:
+                _hr, px_s, val_s = seg[0]
+                py_s = metrics.value_to_y(val_s) * s
+                c_s = _aqi_to_rgb(val_s, sub, style=st, is_dark=is_dark)
+                r_pt = 3.2 * s
+                draw.ellipse((px_s - r_pt, py_s - r_pt, px_s + r_pt, py_s + r_pt), fill=(*c_s, 255))
+            else:
+                r_cap_p = max(1.0, (stroke_w - 1) * 0.5)
+                for k_s in range(len(seg) - 1):
+                    _h0, x0_s, v0_s = seg[k_s]
+                    _h1, x1_s, v1_s = seg[k_s + 1]
+                    y0_s = metrics.value_to_y(v0_s) * s
+                    y1_s = metrics.value_to_y(v1_s) * s
+                    c_seg = _aqi_to_rgb((v0_s + v1_s) * 0.5, sub, style=st, is_dark=is_dark)
+                    draw.line((x0_s, y0_s, x1_s, y1_s), fill=(*c_seg, 255), width=stroke_w, joint="curve")
+                    draw.ellipse((x0_s - r_cap_p, y0_s - r_cap_p, x0_s + r_cap_p, y0_s + r_cap_p), fill=(*c_seg, 255))
+                    draw.ellipse((x1_s - r_cap_p, y1_s - r_cap_p, x1_s + r_cap_p, y1_s + r_cap_p), fill=(*c_seg, 255))
+        if norm_now_hour is not None:
+            nx = metrics.hour_to_x(norm_now_hour) * s
+            draw.line((nx, 2 * s, nx, (plot_y2 + 4) * s), fill=(*ink_rgb, 48), width=s)
+        valid_pairs = [(i, max(0.0, float(v))) for i, v in enumerate(raw_values) if v is not None]
+        if valid_pairs:
+            max_idx_p, max_val_p = max(valid_pairs, key=lambda kv: kv[1])
+            if max_val_p > 0:
+                px_e = metrics.hour_to_x(float(max_idx_p)) * s
+                py_e = metrics.value_to_y(max_val_p) * s
+                col_e = _aqi_to_rgb(max_val_p, sub, style=st, is_dark=is_dark)
+                r_out, r_in = 4.1 * s, 2.0 * s
+                draw.ellipse((px_e - r_out, py_e - r_out, px_e + r_out, py_e + r_out), fill=(*col_e, 255))
+                draw.ellipse((px_e - r_in, py_e - r_in, px_e + r_in, py_e + r_in), fill=(*bg_rgb, 255))
+                tag = "H" if is_en else "C"
+                tb = draw.textbbox((0, 0), tag, font=f_badge)
+                tw, th_t = tb[2] - tb[0], tb[3] - tb[1]
+                tx = max(plot_x1 * s + 2 * s, min(plot_x2 * s - tw - 2 * s, px_e - tw / 2.0 - tb[0]))
+                ty = py_e - r_out - th_t - 4 * s
+                if ty < plot_y1 * s + 1 * s:
+                    ty = py_e + r_out + 3 * s
+                draw.text((tx, ty - tb[1]), tag, font=f_badge, fill=(*ink_rgb, 235))
+        out_img = img.resize((width, height), Image.Resampling.LANCZOS) if s > 1 else img
+        _composite_strip_icons(out_img)
+        return out_img, metrics
 
     # Smooth gradient fill & anti-aliased spline curves at 4x scale
     val_floor = (
@@ -1783,11 +2226,12 @@ def render_weather_chart_base(
     x_end = int(round(plot_x2 * s))
     y_bot = int(round(plot_y2 * s))
     y_top_lim = int(round(plot_y1 * s))
+    now_hour = norm_now_hour
     now_x = metrics.hour_to_x(now_hour) * s if now_hour is not None else -1.0
 
     # Shaded harmful-AQI window & dashed threshold hairline behind curve
     if m_norm == "aqi":
-        aqi_info = analyze_aqi_harm_window(pts, sub_mode=sub, lang=lang)
+        aqi_info = analyze_aqi_harm_window(pts, sub_mode=sub, lang=lang, next_hour_0=next_hour_0)
         harm_rng_a = aqi_info["harm_range"]
         if harm_rng_a is not None:
             hx1_a = max(plot_x1 * s, metrics.hour_to_x(harm_rng_a[0]) * s)
@@ -1818,7 +2262,7 @@ def render_weather_chart_base(
 
     # Shaded harmful-UV time window & dashed threshold hairline behind curve
     if m_norm == "uv":
-        uv_info = analyze_uv_harm_window(pts, lang=lang)
+        uv_info = analyze_uv_harm_window(pts, lang=lang, next_hour_0=next_hour_0)
         harm_rng = uv_info["harm_range"]
         if harm_rng is not None:
             hx1 = max(plot_x1 * s, metrics.hour_to_x(harm_rng[0]) * s)
@@ -1851,7 +2295,7 @@ def render_weather_chart_base(
     if m_norm == "rain" and sub == "mm":
         bar_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
         bd = ImageDraw.Draw(bar_layer)
-        slot_w = ((plot_x2 - plot_x1) / 23.0) * 0.52 * s
+        slot_w = ((plot_x2 - plot_x1) / MAX_SCRUB_HOUR) * 0.52 * s
         y_bot_f = plot_y2 * s
         bar_rad = max(1, int(round((1 if st in ("sans", "serif") else 2) * s)))
         for p in pts:
@@ -1917,8 +2361,15 @@ def render_weather_chart_base(
     alpha_past_d = ImageDraw.Draw(alpha_past_1x) if alpha_past_1x is not None else None
 
     for cx in range(wp_1x):
-        hf = (cx / max(1, wp_1x - 1)) * 23.0
-        cv_val = sample_series(curve_values, hf, min_val=val_floor, max_val=val_ceil, mode=curve_mode)
+        hf = (cx / max(1, wp_1x - 1)) * MAX_SCRUB_HOUR
+        cv_val = sample_series(
+            curve_values,
+            hf,
+            min_val=val_floor,
+            max_val=val_ceil,
+            mode=curve_mode,
+            next_val=next_curve_val,
+        )
         col = _val_color(cv_val)
         fut_cols_1x.append(col)
         past_cols_1x.append(_lerp_rgb(col, past_tint, past_blend))
@@ -1942,8 +2393,15 @@ def render_weather_chart_base(
     future_xy: list[tuple[float, float]] = []
 
     def _y_at_px(px_f: float) -> float:
-        hf_s = ((px_f - x_start) / max(1, x_end - x_start)) * 23.0
-        sv = sample_series(curve_values, hf_s, min_val=val_floor, max_val=val_ceil, mode=curve_mode)
+        hf_s = ((px_f - x_start) / max(1, x_end - x_start)) * MAX_SCRUB_HOUR
+        sv = sample_series(
+            curve_values,
+            hf_s,
+            min_val=val_floor,
+            max_val=val_ceil,
+            mode=curve_mode,
+            next_val=next_curve_val,
+        )
         return metrics.value_to_y(sv) * s
 
     if now_hour is None:
@@ -1975,12 +2433,15 @@ def render_weather_chart_base(
         if len(full_1x) < width:
             full_1x.extend([cols_1x[-1]] * (width - len(full_1x)))
         row_im = Image.new("RGB", (width, 1))
-        row_im.putdata(full_1x)
-        return row_im.resize((cw, 1), Image.Resampling.BILINEAR).resize((cw, out_h), Image.Resampling.NEAREST)
-
-    strip_fut_plot = Image.new("RGB", (wp_1x, 1))
-    strip_fut_plot.putdata(fut_cols_1x)
-    strip_fut_plot_4x = strip_fut_plot.resize((w_plot, h_plot), Image.Resampling.BILINEAR).convert("RGBA")
+        try:
+            row_im.putdata(full_1x)
+            row_cw = row_im.resize((cw, 1), Image.Resampling.BILINEAR)
+            try:
+                return row_cw.resize((cw, out_h), Image.Resampling.NEAREST)
+            finally:
+                row_cw.close()
+        finally:
+            row_im.close()
 
     if len(past_xy) >= 2 and alpha_past_1x is not None:
         clip_past = Image.new("L", (w_plot, h_plot), 0)
@@ -1990,12 +2451,20 @@ def render_weather_chart_base(
             + [(past_xy[-1][0] - x_start, float(h_plot - 1))]
         )
         ImageDraw.Draw(clip_past).polygon(poly_past, fill=255)
-        alpha_past_4x = ImageChops.darker(alpha_past_1x.resize((w_plot, h_plot), Image.Resampling.BILINEAR), clip_past)
+        ap_rs = alpha_past_1x.resize((w_plot, h_plot), Image.Resampling.BILINEAR)
+        alpha_past_4x = ImageChops.darker(ap_rs, clip_past)
+        ap_rs.close()
+        clip_past.close()
         strip_past_plot = Image.new("RGB", (wp_1x, 1))
         strip_past_plot.putdata(past_cols_1x)
-        fill_past = strip_past_plot.resize((w_plot, h_plot), Image.Resampling.BILINEAR).convert("RGBA")
+        sp_rs = strip_past_plot.resize((w_plot, h_plot), Image.Resampling.BILINEAR)
+        strip_past_plot.close()
+        fill_past = sp_rs.convert("RGBA")
+        sp_rs.close()
         fill_past.putalpha(alpha_past_4x)
+        alpha_past_4x.close()
         img.alpha_composite(fill_past, dest=(x_start, y_top_lim))
+        fill_past.close()
 
     if len(future_xy) >= 2:
         clip_fut = Image.new("L", (w_plot, h_plot), 0)
@@ -2005,18 +2474,28 @@ def render_weather_chart_base(
             + [(future_xy[-1][0] - x_start, float(h_plot - 1))]
         )
         ImageDraw.Draw(clip_fut).polygon(poly_fut, fill=255)
-        alpha_fut_4x = ImageChops.darker(alpha_fut_1x.resize((w_plot, h_plot), Image.Resampling.BILINEAR), clip_fut)
-        fill_fut = strip_fut_plot_4x
+        af_rs = alpha_fut_1x.resize((w_plot, h_plot), Image.Resampling.BILINEAR)
+        alpha_fut_4x = ImageChops.darker(af_rs, clip_fut)
+        af_rs.close()
+        clip_fut.close()
+        strip_fut_plot = Image.new("RGB", (wp_1x, 1))
+        strip_fut_plot.putdata(fut_cols_1x)
+        sf_rs = strip_fut_plot.resize((w_plot, h_plot), Image.Resampling.BILINEAR)
+        strip_fut_plot.close()
+        fill_fut = sf_rs.convert("RGBA")
+        sf_rs.close()
         fill_fut.putalpha(alpha_fut_4x)
+        alpha_fut_4x.close()
         img.alpha_composite(fill_fut, dest=(x_start, y_top_lim))
+        fill_fut.close()
 
     # Optional secondary wind gust / wind speed comparison dotted line
     if m_norm == "wind" and aux_values:
         aux_col = (185, 224, 245, 115) if is_dark else (60, 125, 168, 115)
         aux_pts: list[tuple[float, float]] = []
         for px in range(x_start, x_end + 1, 2 * s):
-            hf = ((px - x_start) / max(1, x_end - x_start)) * 23.0
-            av = sample_series(aux_values, hf, min_val=0.0, mode="pchip")
+            hf = ((px - x_start) / max(1, x_end - x_start)) * MAX_SCRUB_HOUR
+            av = sample_series(aux_values, hf, min_val=0.0, mode="pchip", next_val=next_aux_val)
             aux_pts.append((float(px), metrics.value_to_y(av) * s))
         for i in range(0, len(aux_pts) - 1, 2):
             draw.line((aux_pts[i][0], aux_pts[i][1], aux_pts[i + 1][0], aux_pts[i + 1][1]), fill=aux_col, width=max(1, s))
@@ -2080,9 +2559,13 @@ def render_weather_chart_base(
             if last_len >= 2.0 * s:
                 _flush_dash(cur_dash)
 
-        stroke_past = _build_cw_strip(past_cols_1x, st_h).convert("RGBA")
+        sp_rgb = _build_cw_strip(past_cols_1x, st_h)
+        stroke_past = sp_rgb.convert("RGBA")
+        sp_rgb.close()
         stroke_past.putalpha(mask_past)
+        mask_past.close()
         img.alpha_composite(stroke_past, dest=(0, y_st_top))
+        stroke_past.close()
 
     if len(future_xy) >= 2:
         mask_fut = Image.new("L", (cw, st_h), 0)
@@ -2091,9 +2574,13 @@ def render_weather_chart_base(
         mf_d.line(fut_loc, fill=255, width=stroke_w, joint="curve")
         _cap(mf_d, future_xy[0][0], future_xy[0][1], 255)
         _cap(mf_d, future_xy[-1][0], future_xy[-1][1], 255)
-        stroke_fut = _build_cw_strip(fut_cols_1x, st_h).convert("RGBA")
+        sf_rgb = _build_cw_strip(fut_cols_1x, st_h)
+        stroke_fut = sf_rgb.convert("RGBA")
+        sf_rgb.close()
         stroke_fut.putalpha(mask_fut)
+        mask_fut.close()
         img.alpha_composite(stroke_fut, dest=(0, y_st_top))
+        stroke_fut.close()
 
     # Subtle vertical "now" marker hairline behind scrubber
     if now_hour is not None:
@@ -2135,5 +2622,10 @@ def render_weather_chart_base(
         elif values[max_idx] > 0:
             _draw_extrema(max_idx, hi_tag)
 
-    out_img = img.resize((width, height), Image.Resampling.LANCZOS) if s > 1 else img
+    if s > 1:
+        out_img = img.resize((width, height), Image.Resampling.LANCZOS)
+        img.close()
+    else:
+        out_img = img
+    _composite_strip_icons(out_img)
     return out_img, metrics

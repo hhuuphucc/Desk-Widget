@@ -1,21 +1,23 @@
 ========================================================================
-desk-widget — Complete Uninstall Guide
+desk-widget — Complete Uninstall Guide (Windows)
 ========================================================================
 [1] ENGLISH (below)  |  [2] TIẾNG VIỆT (scroll down)
 
 
 ========================================================================
-[1] ENGLISH — Complete Uninstall (Windows & macOS)
+[1] ENGLISH — Complete Uninstall (Windows)
 ========================================================================
 Note: desk-widget does NOT modify the Windows Registry or install
-background system services. The commands below stop the app and remove
-all downloaded files, auto-start entries, shortcuts, and local settings.
+background system services. The commands below stop ONLY exact
+desk-widget.exe or widget.py processes (without touching test_widget.py
+or unrelated Python apps) and remove downloaded files, auto-start
+entries, shortcuts, and local settings.
 
---- 1A. WINDOWS — PowerShell (Recommended) ---
+--- 1A. PowerShell (Recommended) ---
 Open PowerShell (Win + X -> Terminal / PowerShell), paste and press Enter:
 
-Get-Process desk-widget -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*widget.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='desk-widget.exe'" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '(?i)(?:^|\s)(?:"(?:[^"]*\\)?widget\.py"|(?:[^\s"]*\\)?widget\.py)(?:\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\desk-widget.lnk" -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'desk-widget.lnk') -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:APPDATA\desk-widget" -Recurse -Force -ErrorAction SilentlyContinue
@@ -23,7 +25,13 @@ Remove-Item (Join-Path $HOME 'Downloads\desk-widget*.exe') -Force -ErrorAction S
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'desk-widget*.exe') -Force -ErrorAction SilentlyContinue
 Remove-Item '.\desk-widget*.exe' -Force -ErrorAction SilentlyContinue
 
---- 1B. WINDOWS — Command Prompt (CMD) ---
+Optional — if you saved a WAQI token (Windows DPAPI encrypted file):
+Remove-Item "$env:LOCALAPPDATA\desk-widget\.waqi_secret.bin" -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:LOCALAPPDATA\desk-widget" -Force -ErrorAction SilentlyContinue
+
+(If running from source, also delete your cloned desk-widget folder.)
+
+--- 1B. Command Prompt (CMD) ---
 Open Command Prompt (cmd.exe), paste and press Enter:
 
 taskkill /F /IM desk-widget.exe >nul 2>&1
@@ -33,29 +41,27 @@ rmdir /S /Q "%APPDATA%\desk-widget" >nul 2>&1
 del /F /Q "%USERPROFILE%\Downloads\desk-widget*.exe" >nul 2>&1
 del /F /Q "%USERPROFILE%\Desktop\desk-widget*.exe" >nul 2>&1
 
---- 1C. macOS — Terminal (Apple Silicon & Intel) ---
-Open Terminal (Cmd + Space -> Terminal), paste and press Enter:
+Optional — remove saved WAQI DPAPI token file (if created):
+del /F /Q "%LOCALAPPDATA%\desk-widget\.waqi_secret.bin" >nul 2>&1
+rmdir "%LOCALAPPDATA%\desk-widget" >nul 2>&1
 
-pkill -f desk-widget || true
-pkill -f "widget.py" || true
-launchctl unload "$HOME/Library/LaunchAgents/com.deskwidget.app.plist" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/com.deskwidget.app.plist"
-rm -rf /Applications/desk-widget.app "$HOME/Applications/desk-widget.app" "$HOME/Library/Application Support/desk-widget"
-rm -f "$HOME/Downloads"/desk-widget*.dmg "$HOME/Desktop"/desk-widget*.dmg
+(If running from source with pythonw.exe/python.exe, use the PowerShell
+commands in 1A to stop only the exact widget.py script safely.)
 
 
 ========================================================================
-[2] TIẾNG VIỆT — Gỡ bỏ hoàn toàn ứng dụng (Windows & macOS)
+[2] TIẾNG VIỆT — Gỡ bỏ hoàn toàn ứng dụng (Windows)
 ========================================================================
 Lưu ý: desk-widget KHÔNG ghi vào Windows Registry và không cài dịch vụ
-nền hệ thống. Các lệnh dưới đây sẽ tắt app và xóa sạch file đã tải,
-tự khởi động cùng hệ điều hành, shortcut và toàn bộ dữ liệu đã lưu.
+nền hệ thống. Các lệnh dưới đây CHỈ tắt đúng desk-widget.exe hoặc đúng
+tệp widget.py (không ảnh hưởng test_widget.py hay tiến trình Python khác)
+và xóa sạch file đã tải, tự khởi động, shortcut cùng dữ liệu cục bộ.
 
---- 2A. WINDOWS — PowerShell (Khuyên dùng) ---
+--- 2A. PowerShell (Khuyên dùng) ---
 Mở PowerShell (Win + X -> Terminal / PowerShell), dán lệnh sau và nhấn Enter:
 
-Get-Process desk-widget -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*widget.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='desk-widget.exe'" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '(?i)(?:^|\s)(?:"(?:[^"]*\\)?widget\.py"|(?:[^\s"]*\\)?widget\.py)(?:\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\desk-widget.lnk" -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'desk-widget.lnk') -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:APPDATA\desk-widget" -Recurse -Force -ErrorAction SilentlyContinue
@@ -63,7 +69,13 @@ Remove-Item (Join-Path $HOME 'Downloads\desk-widget*.exe') -Force -ErrorAction S
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'desk-widget*.exe') -Force -ErrorAction SilentlyContinue
 Remove-Item '.\desk-widget*.exe' -Force -ErrorAction SilentlyContinue
 
---- 2B. WINDOWS — Command Prompt (CMD) ---
+Tùy chọn — nếu bạn từng lưu token WAQI (tệp mã hóa Windows DPAPI):
+Remove-Item "$env:LOCALAPPDATA\desk-widget\.waqi_secret.bin" -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:LOCALAPPDATA\desk-widget" -Force -ErrorAction SilentlyContinue
+
+(Nếu chạy từ mã nguồn, hãy xóa thêm thư mục mã nguồn desk-widget.)
+
+--- 2B. Command Prompt (CMD) ---
 Mở Command Prompt (cmd.exe), dán lệnh sau và nhấn Enter:
 
 taskkill /F /IM desk-widget.exe >nul 2>&1
@@ -73,13 +85,10 @@ rmdir /S /Q "%APPDATA%\desk-widget" >nul 2>&1
 del /F /Q "%USERPROFILE%\Downloads\desk-widget*.exe" >nul 2>&1
 del /F /Q "%USERPROFILE%\Desktop\desk-widget*.exe" >nul 2>&1
 
---- 2C. macOS — Terminal (Apple Silicon & Intel) ---
-Mở Terminal (Cmd + Space -> Terminal), dán lệnh sau và nhấn Enter:
+Tùy chọn — xóa tệp token WAQI DPAPI (nếu từng lưu):
+del /F /Q "%LOCALAPPDATA%\desk-widget\.waqi_secret.bin" >nul 2>&1
+rmdir "%LOCALAPPDATA%\desk-widget" >nul 2>&1
 
-pkill -f desk-widget || true
-pkill -f "widget.py" || true
-launchctl unload "$HOME/Library/LaunchAgents/com.deskwidget.app.plist" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/com.deskwidget.app.plist"
-rm -rf /Applications/desk-widget.app "$HOME/Applications/desk-widget.app" "$HOME/Library/Application Support/desk-widget"
-rm -f "$HOME/Downloads"/desk-widget*.dmg "$HOME/Desktop"/desk-widget*.dmg
+(Nếu chạy từ mã nguồn bằng pythonw.exe/python.exe, hãy dùng lệnh
+PowerShell ở mục 2A để chỉ dừng đúng tệp widget.py một cách an toàn.)
 ========================================================================

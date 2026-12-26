@@ -1,14 +1,16 @@
-"""Modern Material-inspired UI helpers for Tkinter dialogs (Windows & macOS)."""
+"""Modern Material-inspired UI helpers for Tkinter dialogs (Windows)."""
 
 from __future__ import annotations
 
 import calendar as pycal
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, timedelta
 import sys
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
+import weakref
 from PIL import Image, ImageDraw, ImageTk
 
 BG_SHELL = "#F0F4F9"
@@ -71,19 +73,19 @@ _DIALOG_THEMES: dict[tuple[str, bool], DialogPalette] = {
         danger_bg="#4D1E1B", danger_hover="#632622", danger_fg="#F2B8B5",
         ink="#E6E0E9", muted="#CAC4D0", subtle="#938F99", check_shape="rounded", check_radius=6, card_radius=16,
     ),
-    ("macos", False): DialogPalette(
-        style="macos", is_dark=False, shell="#ECEFF4", card="#FFFFFF", field="#E5E9F0", field_hover="#D8DFE9",
-        border="#CDD5E0", divider="#E2E7EE", accent="#007AFF", accent_hover="#0062CC", accent_fg="#FFFFFF",
-        tonal_bg="#DCEEFF", tonal_hover="#C6E2FF", tonal_fg="#004080",
-        danger_bg="#FFE5E5", danger_hover="#FFD1D1", danger_fg="#FF3B30",
-        ink="#1D1D1F", muted="#515154", subtle="#86868B", check_shape="rounded", check_radius=5, card_radius=11,
+    ("aqua", False): DialogPalette(
+        style="aqua", is_dark=False, shell="#E8F5F6", card="#FFFFFF", field="#EDF7F8", field_hover="#DDF0F2",
+        border="#C2DFE2", divider="#D9ECED", accent="#147D86", accent_hover="#0F666E", accent_fg="#FFFFFF",
+        tonal_bg="#D4F0F2", tonal_hover="#BCE6E9", tonal_fg="#0B4F55",
+        danger_bg="#FCE8E6", danger_hover="#F8D2CE", danger_fg="#B3261E",
+        ink="#0E2A30", muted="#3B626B", subtle="#6A8D94", check_shape="rounded", check_radius=5, card_radius=12,
     ),
-    ("macos", True): DialogPalette(
-        style="macos", is_dark=True, shell="#1C1C1E", card="#2C2C2E", field="#3A3A3C", field_hover="#48484A",
-        border="#424245", divider="#38383A", accent="#0A84FF", accent_hover="#3399FF", accent_fg="#FFFFFF",
-        tonal_bg="#143D66", tonal_hover="#1D4E80", tonal_fg="#BFE0FF",
-        danger_bg="#4D1C1E", danger_hover="#662427", danger_fg="#FF453A",
-        ink="#F5F5F7", muted="#AEAEB2", subtle="#8E8E93", check_shape="rounded", check_radius=5, card_radius=11,
+    ("aqua", True): DialogPalette(
+        style="aqua", is_dark=True, shell="#0D191C", card="#152529", field="#1C3035", field_hover="#243E44",
+        border="#264147", divider="#1D3338", accent="#85CED1", accent_hover="#9FD9DC", accent_fg="#0B1B1E",
+        tonal_bg="#1B3C42", tonal_hover="#244E55", tonal_fg="#85CED1",
+        danger_bg="#4D1E1B", danger_hover="#632622", danger_fg="#F2B8B5",
+        ink="#ECF9FA", muted="#92B8BE", subtle="#62858B", check_shape="rounded", check_radius=5, card_radius=12,
     ),
     ("xiaomi", False): DialogPalette(
         style="xiaomi", is_dark=False, shell="#F4F5F7", card="#FFFFFF", field="#FFF1E6", field_hover="#FFE2CC",
@@ -149,26 +151,25 @@ def get_dialog_theme(style: str = "pixel", is_dark: bool = False) -> DialogPalet
     st = (style or "pixel").strip().lower()
     if st in ("esl",):
         st = "sans"
-    elif st not in ("macos", "pixel", "xiaomi", "botanical", "serif", "sans"):
+    elif st not in ("aqua", "pixel", "xiaomi", "botanical", "serif", "sans"):
         st = "pixel"
     return _DIALOG_THEMES[(st, bool(is_dark))]
 
-_STYLED_ROOTS: set[int] = set()
+_STYLED_ROOTS: weakref.WeakSet[tk.Misc] = weakref.WeakSet()
 
 
 def apply_modern_ttk_style(win: tk.Misc, palette: DialogPalette | None = None) -> None:
     """Configure clean flat ttk styles for Combobox, Scrollbar & Treeview matching `palette`."""
     p = palette or get_dialog_theme("pixel", False)
     root = win.winfo_toplevel()
-    rid = id(root)
     style = ttk.Style(root)
-    if rid not in _STYLED_ROOTS:
+    if root not in _STYLED_ROOTS:
         try:
             if style.theme_use() != "clam":
                 style.theme_use("clam")
         except Exception:
             pass
-        _STYLED_ROOTS.add(rid)
+        _STYLED_ROOTS.add(root)
 
     disabled_bg = "#2A303B" if p.is_dark else "#F1F3F4"
     disabled_fg = "#6D7480" if p.is_dark else "#9AA0A6"
@@ -215,6 +216,42 @@ def apply_modern_ttk_style(win: tk.Misc, palette: DialogPalette | None = None) -
     )
 
 
+_ROUNDED_RECT_CACHE_MAX = 64
+_ROUNDED_RECT_CACHE: weakref.WeakKeyDictionary[tk.Misc, OrderedDict[tuple, ImageTk.PhotoImage]] = weakref.WeakKeyDictionary()
+_ROUNDED_RECT_BOUND_ROOTS: weakref.WeakSet[tk.Misc] = weakref.WeakSet()
+
+
+def _clear_rounded_rect_cache_for(root: tk.Misc) -> None:
+    cache = _ROUNDED_RECT_CACHE.pop(root, None)
+    if cache is not None:
+        cache.clear()
+
+
+def _cache_root_for(master: tk.Misc) -> tk.Misc:
+    try:
+        top = master.winfo_toplevel()
+        return top if top is not None else master
+    except Exception:
+        return master
+
+
+def _ensure_cache_destroy_hook(root: tk.Misc) -> None:
+    if root in _ROUNDED_RECT_BOUND_ROOTS:
+        return
+    _ROUNDED_RECT_BOUND_ROOTS.add(root)
+    root_ref = weakref.ref(root)
+
+    def _on_root_destroy(event: tk.Event) -> None:
+        r = root_ref()
+        if r is not None and event.widget is r:
+            _clear_rounded_rect_cache_for(r)
+
+    try:
+        root.bind("<Destroy>", _on_root_destroy, add="+")
+    except Exception:
+        pass
+
+
 def make_rounded_rect_photo(
     master: tk.Misc,
     width: int,
@@ -225,11 +262,23 @@ def make_rounded_rect_photo(
     outline_width: int = 1,
     scale: int = 2,
 ) -> ImageTk.PhotoImage:
-    """Render an anti-aliased rounded rectangle image via 2x Pillow supersampling."""
+    """Render an anti-aliased rounded rectangle image via 2x Pillow supersampling with bounded per-master cache."""
     w = max(4, int(width))
     h = max(4, int(height))
-    sw, sh = w * scale, h * scale
-    sr = max(2, min(int(radius * scale), min(sw, sh) // 2))
+    sc = max(1, int(scale))
+    sw, sh = w * sc, h * sc
+    sr = max(2, min(int(radius * sc), min(sw, sh) // 2))
+    ow = max(1, int(outline_width) * sc) if outline else 0
+    cache_root = _cache_root_for(master)
+    key = (w, h, sr, str(fill).lower(), str(outline).lower() if outline else None, ow, sc)
+
+    cache = _ROUNDED_RECT_CACHE.get(cache_root)
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
+
     im = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(im)
     if outline:
@@ -238,12 +287,22 @@ def make_rounded_rect_photo(
             radius=sr,
             fill=fill,
             outline=outline,
-            width=max(1, outline_width * scale),
+            width=ow,
         )
     else:
         draw.rounded_rectangle((0, 0, sw - 1, sh - 1), radius=sr, fill=fill)
     im = im.resize((w, h), Image.Resampling.LANCZOS)
-    return ImageTk.PhotoImage(im, master=master)
+    photo = ImageTk.PhotoImage(im, master=cache_root)
+
+    if cache is None:
+        cache = OrderedDict()
+        _ROUNDED_RECT_CACHE[cache_root] = cache
+        _ensure_cache_destroy_hook(cache_root)
+    cache[key] = photo
+    cache.move_to_end(key)
+    while len(cache) > _ROUNDED_RECT_CACHE_MAX:
+        cache.popitem(last=False)
+    return photo
 
 
 def _fit_control_height(parent: tk.Misc, min_height: int, font: tuple, pad_y: int = 10) -> int:
@@ -324,9 +383,15 @@ def make_pill_button(
         if getattr(lbl, "_enabled", True) and command is not None:
             command()
 
+    def _on_destroy(event: tk.Event) -> None:
+        if event.widget is lbl:
+            lbl._pill_refs = ()  # type: ignore[attr-defined]
+            lbl._retheme_fn = None  # type: ignore[attr-defined]
+
     lbl.bind("<Enter>", _on_enter)
     lbl.bind("<Leave>", _on_leave)
     lbl.bind("<Button-1>", _on_click)
+    lbl.bind("<Destroy>", _on_destroy, add="+")
     return lbl
 
 
@@ -413,12 +478,14 @@ class ModernCheckbox(tk.Frame):
         self._sync()
 
     def _on_destroy(self, event: tk.Event) -> None:
-        if event.widget is self and self._trace_id:
-            try:
-                self.var.trace_remove("write", self._trace_id)
-            except Exception:
-                pass
-            self._trace_id = ""
+        if event.widget is self:
+            if self._trace_id:
+                try:
+                    self.var.trace_remove("write", self._trace_id)
+                except Exception:
+                    pass
+                self._trace_id = ""
+            self._imgs.clear()
 
     def _sync(self) -> None:
         if not self.winfo_exists():
@@ -591,6 +658,9 @@ class ModernDropdown(tk.Label):
                     self._pop.destroy()
                 except Exception:
                     pass
+            self._pop = None
+            self._img_idle = None  # type: ignore[assignment]
+            self._img_hover = None  # type: ignore[assignment]
 
     def _on_enter(self, _e=None) -> None:
         if self._disabled:
@@ -846,7 +916,13 @@ def make_rounded_entry(
         else:
             ent.configure(fg=new_p.subtle)
 
+    def _on_destroy(event: tk.Event) -> None:
+        if event.widget is shell:
+            shell._pill_refs = ()  # type: ignore[attr-defined]
+            shell._retheme_fn = None  # type: ignore[attr-defined]
+
     shell._retheme_fn = _retheme_entry  # type: ignore[attr-defined]
+    shell.bind("<Destroy>", _on_destroy, add="+")
     if placeholder:
         attach_placeholder(ent, textvariable, placeholder, fg=fg, ph_fg=ph_fg)
     return shell, ent
@@ -866,6 +942,11 @@ def make_rounded_card(
     backdrop = tk.Label(parent, image=card_img, bg=parent_bg, bd=0, highlightthickness=0)
     backdrop._pill_refs = (card_img,)  # type: ignore[attr-defined]
     backdrop.configure(width=width_px, height=height_px)
+    backdrop.bind(
+        "<Destroy>",
+        lambda e: setattr(backdrop, "_pill_refs", ()) if e.widget is backdrop else None,
+        add="+",
+    )
     inner = tk.Frame(backdrop, bg=fill, bd=0, highlightthickness=0)
     inner.place(x=12, y=10, width=max(40, width_px - 24), height=max(40, height_px - 20))
     return backdrop, inner
@@ -1026,13 +1107,10 @@ def open_date_picker(
 
 
 def mousewheel_units(delta: int, platform: str | None = None) -> int:
-    """Normalize Tk <MouseWheel> delta into scroll units for Windows, trackpads, and macOS."""
+    """Normalize Tk <MouseWheel> delta into scroll units for Windows and trackpads."""
     if not delta:
         return 0
-    plat = (platform or sys.platform).lower()
-    if plat == "darwin":
-        step = max(1, min(3, abs(int(delta))))
-        return -step if delta > 0 else step
+    del platform
     if abs(delta) < 120:
         return -1 if delta > 0 else 1
     steps = int(round(-delta / 120.0))
@@ -1203,11 +1281,251 @@ def make_info_button(
         pop.bind("<Escape>", lambda _e=None: _close_pop())
         return "break"
 
+    def _on_destroy(event: tk.Event) -> None:
+        if event.widget is btn:
+            _close_pop()
+            btn._imgs = ()  # type: ignore[attr-defined]
+            btn._retheme_fn = None  # type: ignore[attr-defined]
+
     btn.bind("<Enter>", lambda _e=None: btn.configure(image=btn._imgs[1]))
     btn.bind("<Leave>", lambda _e=None: btn.configure(image=btn._imgs[0]))
     btn.bind("<Button-1>", _toggle)
-    btn.bind("<Destroy>", lambda _e=None: _close_pop(), add="+")
+    btn.bind("<Destroy>", _on_destroy, add="+")
     return btn
+
+
+_RESIZE_HT_CODES: dict[str, int] = {
+    "W": 10,   # HTLEFT
+    "E": 11,   # HTRIGHT
+    "N": 12,   # HTTOP
+    "NW": 13,  # HTTOPLEFT
+    "NE": 14,  # HTTOPRIGHT
+    "S": 15,   # HTBOTTOM
+    "SW": 16,  # HTBOTTOMLEFT
+    "SE": 17,  # HTBOTTOMRIGHT
+}
+
+_RESIZE_CURSORS: dict[str, str] = {
+    "NW": "size_nw_se",
+    "SE": "size_nw_se",
+    "NE": "size_ne_sw",
+    "SW": "size_ne_sw",
+    "E": "size_we",
+    "W": "size_we",
+    "N": "size_ns",
+    "S": "size_ns",
+}
+
+
+def _get_top_hwnd(win: tk.Misc) -> int:
+    """Resolve the true top-level Win32 HWND for smooth DWM resizing."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+
+        hwnd = int(win.winfo_id())
+        if not hwnd:
+            return 0
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.GetAncestor.restype = ctypes.c_void_p
+        top_hwnd = int(user32.GetAncestor(ctypes.c_void_p(hwnd), 2) or 0)  # GA_ROOT = 2
+        if top_hwnd:
+            return top_hwnd
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        user32.GetParent.restype = ctypes.c_void_p
+        parent_hwnd = int(user32.GetParent(ctypes.c_void_p(hwnd)) or 0)
+        return parent_hwnd or hwnd
+    except Exception:
+        return 0
+
+
+def attach_popup_resize(
+    win: tk.Toplevel,
+    *,
+    min_w: int = 320,
+    min_h: int = 240,
+    edge_px: int = 8,
+    corner_px: int = 18,
+    border_bg: str | None = None,
+) -> dict:
+    """Attach 8 invisible 4-edge & 4-corner resize handles using native Windows DWM resize with pure-Tk fallback."""
+    eff_min_w = max(120, int(min_w))
+    eff_min_h = max(100, int(min_h))
+    e = max(4, int(edge_px))
+    c = max(e, int(corner_px))
+
+    win.resizable(True, True)
+    win.minsize(eff_min_w, eff_min_h)
+
+    old_handles = getattr(win, "_resize_handles", None)
+    if old_handles:
+        h_iter = old_handles.values() if isinstance(old_handles, dict) else old_handles
+        for hw in list(h_iter):
+            try:
+                if hw.winfo_exists():
+                    hw.destroy()
+            except Exception:
+                pass
+
+    if border_bg is None:
+        try:
+            bg_col = str(win.cget("bg"))
+        except Exception:
+            bg_col = BG_SHELL
+    else:
+        bg_col = str(border_bg)
+
+    placements: dict[str, dict[str, float | int]] = {
+        "N": {"x": c, "y": 0, "relwidth": 1.0, "width": -2 * c, "height": e},
+        "S": {"x": c, "rely": 1.0, "y": -e, "relwidth": 1.0, "width": -2 * c, "height": e},
+        "W": {"x": 0, "y": c, "width": e, "relheight": 1.0, "height": -2 * c},
+        "E": {"relx": 1.0, "x": -e, "y": c, "width": e, "relheight": 1.0, "height": -2 * c},
+        "NW": {"x": 0, "y": 0, "width": c, "height": c},
+        "NE": {"relx": 1.0, "x": -c, "y": 0, "width": c, "height": c},
+        "SW": {"x": 0, "rely": 1.0, "y": -c, "width": c, "height": c},
+        "SE": {"relx": 1.0, "x": -c, "rely": 1.0, "y": -c, "width": c, "height": c},
+    }
+
+    handles: dict[str, tk.Frame] = {}
+    drag_state: dict[str, object] = {}
+    last_size: list[int] = [0, 0]
+
+    def _apply_fallback_drag(zone: str, x_root: int, y_root: int) -> None:
+        if not drag_state or not win.winfo_exists():
+            return
+        dx = int(x_root) - int(drag_state["rx"])  # type: ignore[arg-type]
+        dy = int(y_root) - int(drag_state["ry"])  # type: ignore[arg-type]
+        sx_win = int(drag_state["x"])  # type: ignore[arg-type]
+        sy_win = int(drag_state["y"])  # type: ignore[arg-type]
+        sw = int(drag_state["w"])  # type: ignore[arg-type]
+        sh = int(drag_state["h"])  # type: ignore[arg-type]
+        nx, ny, nw, nh = sx_win, sy_win, sw, sh
+        if "E" in zone:
+            nw = max(eff_min_w, sw + dx)
+        elif "W" in zone:
+            nw = max(eff_min_w, sw - dx)
+            nx = sx_win + (sw - nw)
+        if "S" in zone:
+            nh = max(eff_min_h, sh + dy)
+        elif "N" in zone:
+            nh = max(eff_min_h, sh - dy)
+            ny = sy_win + (sh - nh)
+        win.geometry(f"{nw}x{nh}+{nx}+{ny}")
+
+    def _start_resize(zone: str, ht_code: int, event: tk.Event) -> str:
+        if not win.winfo_exists():
+            return "break"
+        if sys.platform == "win32":
+            hwnd = _get_top_hwnd(win)
+            if hwnd:
+                try:
+                    import ctypes
+
+                    user32 = ctypes.windll.user32
+                    user32.ReleaseCapture()
+                    user32.SendMessageW.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_uint,
+                        ctypes.c_size_t,
+                        ctypes.c_ssize_t,
+                    ]
+                    user32.SendMessageW.restype = ctypes.c_ssize_t
+                    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x00A1, ht_code, 0)  # WM_NCLBUTTONDOWN
+                    return "break"
+                except Exception:
+                    pass
+        drag_state.clear()
+        drag_state.update(
+            zone=zone,
+            rx=int(event.x_root),
+            ry=int(event.y_root),
+            x=int(win.winfo_x()),
+            y=int(win.winfo_y()),
+            w=max(eff_min_w, int(win.winfo_width())),
+            h=max(eff_min_h, int(win.winfo_height())),
+        )
+        return "break"
+
+    def _on_motion(zone: str, event: tk.Event) -> str:
+        if drag_state.get("zone") == zone:
+            _apply_fallback_drag(zone, int(event.x_root), int(event.y_root))
+        return "break"
+
+    def _on_release(_event: tk.Event) -> str:
+        drag_state.clear()
+        return "break"
+
+    def _lift_handles() -> None:
+        if not handles:
+            return
+        for z in ("N", "S", "E", "W", "NW", "NE", "SW", "SE"):
+            hw = handles.get(z)
+            if hw is not None:
+                try:
+                    if hw.winfo_exists():
+                        hw.lift()
+                except Exception:
+                    pass
+
+    for zone in ("N", "S", "E", "W", "NW", "NE", "SW", "SE"):
+        ht_code = _RESIZE_HT_CODES[zone]
+        cursor = _RESIZE_CURSORS[zone]
+        hw = tk.Frame(win, bg=bg_col, bd=0, highlightthickness=0, cursor=cursor)
+        hw._resize_zone = zone  # type: ignore[attr-defined]
+        hw._resize_ht = ht_code  # type: ignore[attr-defined]
+        hw._skip_retheme = True  # type: ignore[attr-defined]
+        hw.place(**placements[zone])
+        hw.bind("<ButtonPress-1>", lambda ev, z=zone, ht=ht_code: _start_resize(z, ht, ev))
+        hw.bind("<B1-Motion>", lambda ev, z=zone: _on_motion(z, ev))
+        hw.bind("<ButtonRelease-1>", _on_release)
+        handles[zone] = hw
+
+    _lift_handles()
+
+    def _on_configure(event: tk.Event) -> None:
+        if event.widget is not win:
+            return
+        nw, nh = int(getattr(event, "width", 0) or 0), int(getattr(event, "height", 0) or 0)
+        if nw != last_size[0] or nh != last_size[1]:
+            last_size[0], last_size[1] = nw, nh
+            _lift_handles()
+
+    def _on_map(event: tk.Event) -> None:
+        if event.widget is win:
+            _lift_handles()
+
+    def _on_destroy(event: tk.Event) -> None:
+        if event.widget is win:
+            handles.clear()
+            drag_state.clear()
+            if hasattr(win, "_resize_handles"):
+                win._resize_handles = {}  # type: ignore[attr-defined]
+            if hasattr(win, "_resize_meta"):
+                win._resize_meta = None  # type: ignore[attr-defined]
+
+    win.bind("<Configure>", _on_configure, add="+")
+    win.bind("<Map>", _on_map, add="+")
+    win.bind("<Destroy>", _on_destroy, add="+")
+    try:
+        win.after_idle(_lift_handles)
+    except Exception:
+        pass
+
+    meta = {
+        "handles": handles,
+        "ht_codes": dict(_RESIZE_HT_CODES),
+        "cursors": dict(_RESIZE_CURSORS),
+        "min_w": eff_min_w,
+        "min_h": eff_min_h,
+        "edge_px": e,
+        "corner_px": c,
+        "lift": _lift_handles,
+    }
+    win._resize_handles = handles  # type: ignore[attr-defined]
+    win._resize_meta = meta  # type: ignore[attr-defined]
+    return meta
 
 
 def retheme_dialog_tree(root_win: tk.Misc, old_p: DialogPalette, new_p: DialogPalette) -> None:
@@ -1244,3 +1562,584 @@ def retheme_dialog_tree(root_win: tk.Misc, old_p: DialogPalette, new_p: DialogPa
             _walk(ch)
 
     _walk(root_win)
+    resize_handles = getattr(root_win, "_resize_handles", None)
+    if resize_handles:
+        h_iter = resize_handles.values() if isinstance(resize_handles, dict) else resize_handles
+        for hw in h_iter:
+            try:
+                if hw.winfo_exists():
+                    hw.configure(bg=new_p.shell)
+            except Exception:
+                pass
+
+
+_COLOR_GRID_SWATCHES: tuple[tuple[str, ...], ...] = (
+    ("#FECACA", "#F87171", "#EF4444", "#DC2626", "#B91C1C", "#7F1D1D"),  # Red
+    ("#FED7AA", "#FB923C", "#F97316", "#EA580C", "#C2410C", "#7C2D12"),  # Orange
+    ("#FEF08A", "#FDE047", "#FFD60A", "#EAB308", "#CA8A04", "#854D0E"),  # Yellow
+    ("#BBF7D0", "#4ADE80", "#22C55E", "#16A34A", "#047857", "#14532D"),  # Green
+    ("#99F6E4", "#2DD4BF", "#14B8A6", "#0D9488", "#0F766E", "#115E59"),  # Teal
+    ("#BAE6FD", "#38BDF8", "#0EA5E9", "#2563EB", "#1D4ED8", "#1E3A8A"),  # Blue
+    ("#E9D5FF", "#C084FC", "#A855F7", "#9333EA", "#7E22CE", "#581C87"),  # Purple
+    ("#FBCFE8", "#F472B6", "#EC4899", "#DB2777", "#BE185D", "#831843"),  # Pink
+    ("#FFFFFF", "#E5E7EB", "#9CA3AF", "#6B7280", "#374151", "#111827"),  # Neutral
+)
+
+
+def _norm_hex_color(raw: str, fallback: str = "#FF2D20") -> str:
+    s = str(raw or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            int(s, 16)
+            return f"#{s.upper()}"
+        except ValueError:
+            pass
+    return fallback
+
+
+def _hex_to_hls_tuple(hex_color: str) -> tuple[float, float, float]:
+    import colorsys
+
+    h = _norm_hex_color(hex_color).lstrip("#")
+    r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    return colorsys.rgb_to_hls(r, g, b)
+
+
+def _hls_to_hex(hue: float, light: float, sat: float) -> str:
+    import colorsys
+
+    r, g, b = colorsys.hls_to_rgb(hue % 1.0, max(0.0, min(1.0, light)), max(0.0, min(1.0, sat)))
+    return f"#{int(round(r * 255)):02X}{int(round(g * 255)):02X}{int(round(b * 255)):02X}"
+
+
+def _ui_contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def _lum(hc: str) -> float:
+        h = _norm_hex_color(hc, "#FFFFFF").lstrip("#")
+        vals = []
+        for i in (0, 2, 4):
+            s = int(h[i:i + 2], 16) / 255.0
+            vals.append(s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+    la, lb = _lum(hex_a), _lum(hex_b)
+    hi, lo = (la, lb) if la >= lb else (lb, la)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def open_dot_color_picker(
+    parent: tk.Misc,
+    *,
+    palette: DialogPalette,
+    initial_hex: str = "#FF2D20",
+    mode: str = "auto",
+    target_options: list[dict[str, str]] | None = None,
+    selected_target_id: str = "",
+    lang: str = "vi",
+    preview_bgs: tuple[str, str, str] | None = None,
+    on_apply=None,
+    on_reset_auto=None,
+) -> tk.Toplevel:
+    """Open a modern 2-mode Dot Color Picker (Spectrum Sliders + Color Grid) with Light/Dark preview."""
+    import colorsys
+
+    p = palette
+    is_en = (lang or "vi").strip().lower() == "en"
+    if preview_bgs and len(preview_bgs) == 3:
+        pv_light = _norm_hex_color(preview_bgs[0], "#FFFFFF")
+        pv_dark = _norm_hex_color(preview_bgs[1], "#1C1E24")
+        pv_today = _norm_hex_color(preview_bgs[2], "#FF453A")
+    else:
+        pv_light, pv_dark, pv_today = "#FFFFFF", "#1C1E24", "#FF453A"
+    targets = list(target_options or [])
+    if not targets:
+        targets = [{"id": selected_target_id or "dot", "label": "Dot" if is_en else "Chấm", "color": _norm_hex_color(initial_hex)}]
+
+    cur_target_id = selected_target_id if any(t.get("id") == selected_target_id for t in targets) else str(targets[0].get("id") or "dot")
+    target_map = {str(t.get("id")): t for t in targets}
+
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title("Dot Color Picker" if is_en else "Tùy chỉnh màu chấm")
+    win.configure(bg=p.shell, highlightbackground=p.border, highlightthickness=1)
+    win.resizable(True, True)
+    win.minsize(450, 520)
+    win.transient(parent.winfo_toplevel())
+
+    init_t = target_map.get(cur_target_id, targets[0])
+    start_hex = _norm_hex_color(init_t.get("color") or initial_hex, "#FF2D20")
+    h0, l0, s0 = _hex_to_hls_tuple(start_hex)
+    state: dict[str, object] = {
+        "target_id": cur_target_id,
+        "mode": "custom" if str(mode or "auto").strip().lower() == "custom" else "auto",
+        "tab": "sliders",
+        "hex": start_hex,
+        "h": h0,
+        "s": s0,
+        "l": l0,
+        "updating_entry": False,
+    }
+
+    shell = tk.Frame(win, bg=p.shell, padx=10, pady=10)
+    shell.pack(fill="both", expand=True)
+    card = tk.Frame(shell, bg=p.card, highlightbackground=p.border, highlightthickness=1, padx=14, pady=12)
+    card.pack(fill="both", expand=True)
+
+    # Header
+    hdr = tk.Frame(card, bg=p.card)
+    hdr.pack(fill="x", pady=(0, 8))
+    tk.Label(
+        hdr,
+        text="Dot Color Customization" if is_en else "Tùy chỉnh màu chấm",
+        font=("Segoe UI", 11, "bold"),
+        fg=p.accent,
+        bg=p.card,
+        anchor="w",
+    ).pack(side="left")
+
+    # Target selector (Lunar / Local / Calendar sources)
+    target_var = tk.StringVar(value=str(init_t.get("label") or ""))
+    label_to_id = {str(t.get("label") or t.get("id")): str(t.get("id")) for t in targets}
+    if len(targets) > 1:
+        t_row = tk.Frame(card, bg=p.card)
+        t_row.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            t_row,
+            text="Apply to:" if is_en else "Chỉnh màu cho:",
+            font=("Segoe UI", 9, "bold"),
+            fg=p.muted,
+            bg=p.card,
+        ).pack(side="left", padx=(0, 8))
+        t_dd = make_pill_dropdown(
+            t_row,
+            target_var,
+            [str(t.get("label") or t.get("id")) for t in targets],
+            palette=p,
+            parent_bg=p.card,
+            width_px=275,
+            height=28,
+            command=lambda val: _on_target_change(val),
+        )
+        t_dd.pack(side="left")
+
+    # Mode toggle: Auto vs Custom
+    mode_row = tk.Frame(card, bg=p.card)
+    mode_row.pack(fill="x", pady=(0, 8))
+    mode_btns: dict[str, tk.Label] = {}
+
+    def _refresh_mode_btns() -> None:
+        cur_m = str(state["mode"])
+        for mk, lbl_w in mode_btns.items():
+            act = mk == cur_m
+            txt = str(lbl_w.cget("text"))
+            pw = max(110, len(txt) * 7 + 22)
+            bg_c = p.accent if act else p.field
+            hv_c = p.accent_hover if act else p.field_hover
+            fg_c = p.accent_fg if act else p.ink
+            im_i = make_rounded_rect_photo(mode_row, pw, 26, 7, bg_c)
+            im_h = make_rounded_rect_photo(mode_row, pw, 26, 7, hv_c)
+            lbl_w._pill_refs = (im_i, im_h)  # type: ignore[attr-defined]
+            lbl_w.configure(image=im_i, fg=fg_c)
+
+    def _set_mode(new_mode: str) -> None:
+        state["mode"] = new_mode
+        _refresh_mode_btns()
+        _update_preview()
+
+    for mk, m_txt in (
+        ("auto", "Auto (by background)" if is_en else "Tự động theo nền"),
+        ("custom", "Custom color" if is_en else "Tùy chỉnh màu"),
+    ):
+        mb = make_pill_button(
+            mode_row,
+            m_txt,
+            lambda m=mk: _set_mode(m),
+            bg=p.accent if state["mode"] == mk else p.field,
+            fg=p.accent_fg if state["mode"] == mk else p.ink,
+            hover_bg=p.accent_hover if state["mode"] == mk else p.field_hover,
+            parent_bg=p.card,
+            pad_x=10,
+            height=26,
+            radius=7,
+            font=("Segoe UI", 8, "bold"),
+        )
+        mb.pack(side="left", padx=(0, 6))
+        mode_btns[mk] = mb
+
+    # 2-Mode Picker Tab Switcher
+    tab_row = tk.Frame(card, bg=p.field, highlightbackground=p.border, highlightthickness=1)
+    tab_row.pack(fill="x", pady=(0, 8), ipadx=2, ipady=2)
+    tab_row.columnconfigure(0, weight=1, uniform="cp_tab")
+    tab_row.columnconfigure(1, weight=1, uniform="cp_tab")
+    tab_lbls: dict[str, tk.Label] = {}
+
+    sliders_panel = tk.Frame(card, bg=p.card)
+    grid_panel = tk.Frame(card, bg=p.card)
+
+    def _set_tab(tk_name: str) -> None:
+        state["tab"] = tk_name
+        for name_k, lw in tab_lbls.items():
+            act = name_k == tk_name
+            lw.configure(
+                bg=p.tonal_bg if (act and p.is_dark) else (p.card if act else p.field),
+                fg=p.tonal_fg if (act and p.is_dark) else (p.ink if act else p.muted),
+            )
+        if tk_name == "sliders":
+            grid_panel.pack_forget()
+            sliders_panel.pack(fill="x", before=preview_frame)
+            _draw_sliders()
+        else:
+            sliders_panel.pack_forget()
+            grid_panel.pack(fill="x", before=preview_frame)
+            _highlight_grid_swatch()
+        try:
+            win.update_idletasks()
+            cur_w = max(450, win.winfo_width(), win.winfo_reqwidth() + 8)
+            cur_h = max(win.winfo_height(), win.winfo_reqheight() + 14)
+            if cur_w != win.winfo_width() or cur_h != win.winfo_height():
+                win.geometry(f"{cur_w}x{cur_h}")
+        except Exception:
+            pass
+
+    for col_i, (tk_k, tk_txt) in enumerate((
+        ("sliders", "Spectrum Sliders" if is_en else "Thanh trượt phổ màu"),
+        ("grid", "Color Grid" if is_en else "Bảng ô lưới màu"),
+    )):
+        tl = tk.Label(
+            tab_row,
+            text=tk_txt,
+            font=("Segoe UI", 8, "bold"),
+            pady=5,
+            cursor="hand2",
+            anchor="center",
+        )
+        tl.grid(row=0, column=col_i, sticky="ew", padx=1)
+        tl.bind("<Button-1>", lambda _e, k=tk_k: _set_tab(k))
+        tab_lbls[tk_k] = tl
+
+    # --- Panel 1: Spectrum Sliders (Hue, Saturation, Lightness) ---
+    slider_canvases: dict[str, tk.Canvas] = {}
+    SL_W, SL_H = 316, 20
+
+    def _render_bar_photo(bar_kind: str, w: int, h: int) -> ImageTk.PhotoImage:
+        hue = float(state["h"])
+        sat = float(state["s"])
+        lit = float(state["l"])
+        im = Image.new("RGB", (w, h))
+        px = im.load()
+        for x in range(w):
+            t = x / max(1, w - 1)
+            if bar_kind == "h":
+                r, g, b = colorsys.hls_to_rgb(t, 0.5, 1.0)
+            elif bar_kind == "s":
+                r, g, b = colorsys.hls_to_rgb(hue, max(0.18, min(0.82, lit)), t)
+            else:
+                r, g, b = colorsys.hls_to_rgb(hue, t, max(0.25, sat))
+            rgb = (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+            for y in range(h):
+                px[x, y] = rgb
+        mask = Image.new("L", (w * 2, h * 2), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, w * 2 - 1, h * 2 - 1), radius=h, fill=255)
+        mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+        out = Image.new("RGBA", (w, h), (*Image.new("RGB", (1, 1), p.card).getpixel((0, 0)), 255))
+        out.paste(im, (0, 0), mask)
+        return ImageTk.PhotoImage(out.convert("RGB"), master=win)
+
+    def _draw_sliders() -> None:
+        for bk, cv in slider_canvases.items():
+            cw = max(180, int(cv.winfo_width() or SL_W))
+            bar_im = _render_bar_photo(bk, cw, SL_H)
+            cv._bar_ref = bar_im  # type: ignore[attr-defined]
+            cv.delete("all")
+            cv.create_image(0, 0, anchor="nw", image=bar_im)
+            frac = float(state[bk])
+            kx = max(6, min(cw - 6, int(round(frac * (cw - 1)))))
+            cv.create_oval(kx - 7, 3, kx + 7, SL_H - 3, fill=str(state["hex"]), outline="#FFFFFF", width=2)
+            cv.create_oval(kx - 8, 2, kx + 8, SL_H - 2, fill="", outline="#111827", width=1)
+
+    def _on_slider_drag(bk: str, event: tk.Event) -> None:
+        cv = slider_canvases[bk]
+        cw = max(1, int(cv.winfo_width() or SL_W))
+        frac = max(0.0, min(1.0, float(event.x) / float(cw - 1)))
+        state[bk] = frac
+        state["hex"] = _hls_to_hex(float(state["h"]), float(state["l"]), float(state["s"]))
+        state["mode"] = "custom"
+        _refresh_mode_btns()
+        _sync_hex_entry()
+        _draw_sliders()
+        _update_preview()
+
+    for bk, b_lbl in (
+        ("h", "Hue spectrum" if is_en else "Phổ màu (Hue)"),
+        ("s", "Saturation" if is_en else "Độ bão hòa"),
+        ("l", "Lightness" if is_en else "Độ sáng"),
+    ):
+        tk.Label(sliders_panel, text=b_lbl, font=("Segoe UI", 8, "bold"), fg=p.muted, bg=p.card, anchor="w").pack(fill="x", pady=(2, 2))
+        cv = tk.Canvas(sliders_panel, width=SL_W, height=SL_H, bg=p.card, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack(fill="x", pady=(0, 6))
+        cv.bind("<ButtonPress-1>", lambda e, k=bk: _on_slider_drag(k, e))
+        cv.bind("<B1-Motion>", lambda e, k=bk: _on_slider_drag(k, e))
+        cv.bind("<Configure>", lambda _e: _draw_sliders() if state["tab"] == "sliders" else None)
+        slider_canvases[bk] = cv
+
+    hex_row = tk.Frame(sliders_panel, bg=p.card)
+    hex_row.pack(fill="x", pady=(2, 4))
+    tk.Label(hex_row, text="HEX:", font=("Segoe UI", 9, "bold"), fg=p.muted, bg=p.card).pack(side="left", padx=(0, 6))
+    hex_var = tk.StringVar(value=str(state["hex"]))
+    hex_entry = tk.Entry(
+        hex_row,
+        textvariable=hex_var,
+        font=("Consolas", 10, "bold"),
+        width=10,
+        bg=p.field,
+        fg=p.ink,
+        insertbackground=p.ink,
+        relief="flat",
+        highlightbackground=p.border,
+        highlightthickness=1,
+    )
+    hex_entry.pack(side="left", ipady=3)
+
+    def _sync_hex_entry() -> None:
+        state["updating_entry"] = True
+        hex_var.set(str(state["hex"]))
+        state["updating_entry"] = False
+
+    def _on_hex_typed(*_args) -> None:
+        if state.get("updating_entry"):
+            return
+        raw = hex_var.get().strip().lstrip("#")
+        if len(raw) == 6:
+            try:
+                int(raw, 16)
+            except ValueError:
+                return
+            hx = f"#{raw.upper()}"
+            state["hex"] = hx
+            hh, ll, ss = _hex_to_hls_tuple(hx)
+            state["h"], state["l"], state["s"] = hh, ll, ss
+            state["mode"] = "custom"
+            _refresh_mode_btns()
+            _draw_sliders()
+            _highlight_grid_swatch()
+            _update_preview()
+
+    hex_trace_id = hex_var.trace_add("write", _on_hex_typed)
+
+    def _on_win_destroy_cleanup(event: tk.Event) -> None:
+        if event.widget is win:
+            try:
+                hex_var.trace_remove("write", hex_trace_id)
+            except Exception:
+                pass
+            for cv_w in slider_canvases.values():
+                try:
+                    cv_w._bar_ref = None  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+    win.bind("<Destroy>", _on_win_destroy_cleanup, add="+")
+
+    # --- Panel 2: Color Grid (9 hues x 6 lightness stops = 54 swatches) ---
+    swatch_cells: list[tuple[str, tk.Frame]] = []
+    grid_inner = tk.Frame(grid_panel, bg=p.card)
+    grid_inner.pack(fill="x", pady=(2, 6))
+    for r_i, row_cols in enumerate(_COLOR_GRID_SWATCHES):
+        grid_inner.rowconfigure(r_i, weight=1)
+        for c_i, sw_hex in enumerate(row_cols):
+            grid_inner.columnconfigure(c_i, weight=1, uniform="sw_c")
+            cell = tk.Frame(
+                grid_inner,
+                bg=sw_hex,
+                width=44,
+                height=18,
+                highlightbackground=p.border,
+                highlightthickness=1,
+                cursor="hand2",
+            )
+            cell.grid(row=r_i, column=c_i, padx=2, pady=1, sticky="ew")
+            cell.grid_propagate(False)
+            cell.bind("<Button-1>", lambda _e, hx=sw_hex: _pick_grid_color(hx))
+            swatch_cells.append((sw_hex.upper(), cell))
+
+    def _highlight_grid_swatch() -> None:
+        cur_hx = str(state["hex"]).upper()
+        for sw_hx, cell in swatch_cells:
+            if sw_hx == cur_hx:
+                cell.configure(highlightbackground=p.accent, highlightthickness=2)
+            else:
+                cell.configure(highlightbackground=p.border, highlightthickness=1)
+
+    def _pick_grid_color(hx: str) -> None:
+        state["hex"] = hx.upper()
+        hh, ll, ss = _hex_to_hls_tuple(hx)
+        state["h"], state["l"], state["s"] = hh, ll, ss
+        state["mode"] = "custom"
+        _refresh_mode_btns()
+        _sync_hex_entry()
+        _highlight_grid_swatch()
+        _update_preview()
+
+    # --- Live Light / Dark / Red-Today Preview (borderless dots!) ---
+    preview_frame = tk.Frame(card, bg=p.field, highlightbackground=p.border, highlightthickness=1, padx=10, pady=8)
+    preview_frame.pack(fill="x", pady=(4, 10))
+    tk.Label(
+        preview_frame,
+        text="Preview (no dot border)" if is_en else "Xem trước (chấm không viền)",
+        font=("Segoe UI", 8, "bold"),
+        fg=p.muted,
+        bg=p.field,
+        anchor="w",
+    ).pack(fill="x", pady=(0, 6))
+    pv_row = tk.Frame(preview_frame, bg=p.field)
+    pv_row.pack(fill="x")
+    pv_items: list[tuple[str, str, tk.Canvas, tk.Label]] = []
+    for pv_bg, pv_txt in (
+        (pv_light, "Day" if is_en else "Sáng"),
+        (pv_dark, "Night" if is_en else "Đêm"),
+        (pv_today, "Today" if is_en else "Hôm nay"),
+    ):
+        box = tk.Frame(pv_row, bg=pv_bg, padx=8, pady=6, highlightbackground=p.border, highlightthickness=1)
+        box.pack(side="left", expand=True, fill="x", padx=2)
+        dot_cv = tk.Canvas(box, width=16, height=16, bg=pv_bg, highlightthickness=0, bd=0)
+        dot_cv.pack(side="left", padx=(0, 5))
+        fg_pv = "#111827" if _ui_contrast_ratio("#111827", pv_bg) >= _ui_contrast_ratio("#FFFFFF", pv_bg) else "#FFFFFF"
+        cr_lbl = tk.Label(box, text=pv_txt, font=("Segoe UI", 8, "bold"), fg=fg_pv, bg=pv_bg)
+        cr_lbl.pack(side="left")
+        pv_items.append((pv_bg, pv_txt, dot_cv, cr_lbl))
+
+    def _update_preview() -> None:
+        hx = str(state["hex"])
+        is_auto = str(state["mode"]) == "auto"
+        for pv_bg, pv_txt, dot_cv, cr_lbl in pv_items:
+            show_col = hx
+            if is_auto:
+                # Preview auto contrast shift dynamically (WCAG 1.4.11 non-text >= 3.0:1)
+                if _ui_contrast_ratio(show_col, pv_bg) < 3.0:
+                    if str(state["target_id"]) == "__lunar__":
+                        is_d_pv = _ui_contrast_ratio("#FFFFFF", pv_bg) > _ui_contrast_ratio("#111827", pv_bg)
+                        cands = (
+                            ("#FF5247", "#FF6E63", "#FF8A80", "#FFD60A")
+                            if is_d_pv
+                            else ("#FF2D20", "#D91E18", "#B91C1C", "#991B1B", "#FFD60A")
+                        )
+                        found = ""
+                        for cc in cands:
+                            if _ui_contrast_ratio(cc, pv_bg) >= 3.0:
+                                found = cc
+                                break
+                        show_col = found or (
+                            "#FFFFFF" if _ui_contrast_ratio("#FFFFFF", pv_bg) >= _ui_contrast_ratio("#111827", pv_bg) else "#111827"
+                        )
+                    else:
+                        hh, ll, ss = _hex_to_hls_tuple(show_col)
+                        is_d = _ui_contrast_ratio("#FFFFFF", pv_bg) > _ui_contrast_ratio("#111827", pv_bg)
+                        show_col = _hls_to_hex(hh, 0.72 if is_d else 0.30, max(ss, 0.75))
+            dot_cv.delete("all")
+            dot_cv.create_oval(2, 2, 13, 13, fill=show_col, outline="")
+            ratio = _ui_contrast_ratio(show_col, pv_bg)
+            cr_lbl.configure(text=f"{pv_txt} {ratio:.1f}x")
+
+    def _on_target_change(new_lbl: str) -> None:
+        tid = label_to_id.get(new_lbl)
+        if not tid or tid not in target_map:
+            return
+        state["target_id"] = tid
+        t_info = target_map[tid]
+        hx = _norm_hex_color(t_info.get("color") or initial_hex, "#FF2D20")
+        state["hex"] = hx
+        hh, ll, ss = _hex_to_hls_tuple(hx)
+        state["h"], state["l"], state["s"] = hh, ll, ss
+        _sync_hex_entry()
+        _draw_sliders()
+        _highlight_grid_swatch()
+        _update_preview()
+
+    # Action footer
+    foot = tk.Frame(card, bg=p.card)
+    foot.pack(fill="x")
+
+    def _do_reset_auto() -> None:
+        state["mode"] = "auto"
+        _refresh_mode_btns()
+        _update_preview()
+        if callable(on_reset_auto):
+            on_reset_auto(str(state["target_id"]))
+        win.destroy()
+
+    def _do_apply() -> None:
+        if callable(on_apply):
+            on_apply(str(state["target_id"]), str(state["hex"]), str(state["mode"]))
+        win.destroy()
+
+    make_pill_button(
+        foot,
+        "Reset Auto" if is_en else "Về Auto",
+        _do_reset_auto,
+        bg=p.tonal_bg,
+        fg=p.tonal_fg,
+        hover_bg=p.tonal_hover,
+        parent_bg=p.card,
+        pad_x=10,
+        height=28,
+        radius=8,
+        font=("Segoe UI", 8, "bold"),
+    ).pack(side="left")
+
+    make_pill_button(
+        foot,
+        "Apply" if is_en else "Áp dụng",
+        _do_apply,
+        bg=p.accent,
+        fg=p.accent_fg,
+        hover_bg=p.accent_hover,
+        parent_bg=p.card,
+        pad_x=14,
+        height=28,
+        radius=8,
+        font=("Segoe UI", 8, "bold"),
+    ).pack(side="right", padx=(6, 0))
+
+    make_pill_button(
+        foot,
+        "Cancel" if is_en else "Hủy",
+        win.destroy,
+        bg=p.field,
+        fg=p.ink,
+        hover_bg=p.field_hover,
+        parent_bg=p.card,
+        pad_x=12,
+        height=28,
+        radius=8,
+        font=("Segoe UI", 8, "bold"),
+    ).pack(side="right")
+
+    win.bind("<Escape>", lambda _e: win.destroy())
+    win.bind("<Return>", lambda _e: _do_apply())
+
+    # Expose helpers for deterministic testing & initial layout
+    win._cp_state = state  # type: ignore[attr-defined]
+    win._cp_set_tab = _set_tab  # type: ignore[attr-defined]
+    win._cp_pick_grid = _pick_grid_color  # type: ignore[attr-defined]
+    win._cp_apply = _do_apply  # type: ignore[attr-defined]
+    win._cp_reset_auto = _do_reset_auto  # type: ignore[attr-defined]
+
+    _refresh_mode_btns()
+    _set_tab("sliders")
+    _update_preview()
+    attach_popup_resize(win, min_w=450, min_h=520, border_bg=p.shell)
+
+    win.update_idletasks()
+    pw = max(450, win.winfo_reqwidth() + 8)
+    ph = max(520, win.winfo_reqheight() + 14)
+    try:
+        px = parent.winfo_rootx() + 24
+        py = parent.winfo_rooty() + 24
+    except Exception:
+        px, py = 120, 120
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    px = max(8, min(px, sw - pw - 8))
+    py = max(8, min(py, sh - ph - 40))
+    win.geometry(f"{pw}x{ph}+{px}+{py}")
+    win.deiconify()
+    win.lift()
+    return win

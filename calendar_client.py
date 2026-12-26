@@ -5,13 +5,138 @@ from __future__ import annotations
 import calendar as pycal
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+import hashlib
 import os
 import re
+import unicodedata
 from typing import Iterable
 from urllib.parse import parse_qs, quote, urlparse
 from dateutil.rrule import rrulestr
 from dateutil import tz
 import requests
+
+
+DEFAULT_CALENDAR_COLORS = (
+    "#2B6CB0",
+    "#D97706",
+    "#0F766E",
+    "#9333EA",
+    "#DC2626",
+    "#0284C7",
+    "#16A34A",
+    "#DB2777",
+)
+LOCAL_CALENDAR_ID = "local"
+
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
+
+
+def normalize_color_hex(raw: str, fallback: str = DEFAULT_CALENDAR_COLORS[0]) -> str:
+    """Normalize a hex color string to uppercase '#RRGGBB', falling back cleanly."""
+    for candidate in (raw, fallback, DEFAULT_CALENDAR_COLORS[0]):
+        txt = str(candidate or "").strip()
+        m = _HEX_COLOR_RE.match(txt)
+        if m:
+            h = m.group(1).upper()
+            if len(h) == 3:
+                h = "".join(ch * 2 for ch in h)
+            return f"#{h}"
+    return DEFAULT_CALENDAR_COLORS[0]
+
+
+def _make_stable_calendar_id(url: str, name: str, idx: int, used_ids: set[str]) -> str:
+    norm_u = normalize_calendar_url(url) if url else ""
+    seed = norm_u or (name or f"cal-{idx + 1}").strip().lower()
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+    base = f"cal-{digest}"
+    cid = base
+    suffix = 2
+    while cid in used_ids or cid == LOCAL_CALENDAR_ID:
+        cid = f"{base}-{suffix}"
+        suffix += 1
+    return cid
+
+
+def normalize_calendar_configs(
+    raw_calendars,
+    legacy_ical_urls=None,
+    local_color: str = "",
+) -> list[dict]:
+    """Normalize calendar source configs with stable unique IDs and '#RRGGBB' colors.
+
+    Preserves disabled entries, extra metadata fields, and legacy ``ical_urls``.
+    Duplicate calendar names (or even duplicate URLs) always receive distinct IDs.
+    """
+    items: list = []
+    if raw_calendars:
+        items = list(raw_calendars)
+    elif legacy_ical_urls:
+        items = list(legacy_ical_urls)
+
+    norm_local_color = normalize_color_hex(local_color, "") if str(local_color or "").strip() else ""
+    palette = [c for c in DEFAULT_CALENDAR_COLORS if c.upper() != norm_local_color.upper()]
+    if not palette:
+        palette = list(DEFAULT_CALENDAR_COLORS)
+
+    used_ids: set[str] = set()
+    normalized: list[dict] = []
+
+    for idx, item in enumerate(items):
+        if isinstance(item, CalendarSource):
+            base_dict: dict = {}
+            raw_id = item.id
+            name = str(item.name or f"Lịch {idx + 1}").strip()
+            url = str(item.url or "").strip()
+            enabled = bool(item.enabled)
+            raw_color = item.color
+        elif isinstance(item, dict):
+            base_dict = dict(item)
+            raw_id = str(item.get("id") or "").strip()
+            name = str(item.get("name") or f"Lịch {idx + 1}").strip()
+            url = str(item.get("url") or "").strip()
+            enabled = bool(item.get("enabled", True))
+            raw_color = str(item.get("color") or "").strip()
+        elif isinstance(item, str):
+            url = item.strip()
+            if not url:
+                continue
+            base_dict = {}
+            raw_id = ""
+            name = f"Lịch {idx + 1}"
+            enabled = True
+            raw_color = ""
+        else:
+            continue
+
+        if raw_id:
+            cid = raw_id
+            if cid == LOCAL_CALENDAR_ID or cid in used_ids:
+                suffix = 2
+                base = f"{raw_id}-ics" if cid == LOCAL_CALENDAR_ID else raw_id
+                cid = base if (base != LOCAL_CALENDAR_ID and base not in used_ids) else f"{base}-{suffix}"
+                while cid in used_ids or cid == LOCAL_CALENDAR_ID:
+                    suffix += 1
+                    cid = f"{base}-{suffix}"
+        else:
+            cid = _make_stable_calendar_id(url, name, idx, used_ids)
+        used_ids.add(cid)
+
+        fallback_color = palette[idx % len(palette)]
+        color = normalize_color_hex(raw_color, fallback_color)
+
+        entry = dict(base_dict)
+        entry.update(
+            {
+                "id": cid,
+                "name": name,
+                "url": url,
+                "enabled": enabled,
+                "color": color,
+            }
+        )
+        normalized.append(entry)
+
+    return normalized
 
 
 VN_WEEKDAYS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
@@ -138,6 +263,8 @@ class CalendarSource:
     name: str
     url: str
     enabled: bool = True
+    id: str = ""
+    color: str = ""
 
 
 @dataclass
@@ -154,6 +281,9 @@ class CalendarEvent:
     conference_url: str = ""
     uid: str = ""
     is_recurring: bool = False
+    source_id: str = ""
+    source_color: str = ""
+    source_kind: str = "ics"
 
     @property
     def time_label(self) -> str:
@@ -241,6 +371,10 @@ def _classify_meeting_url(url: str) -> str:
     return "Mở Link"
 
 
+_MEETING_SCHEME_PAT = r"(?:https?|zoommtg|discord|msteams|tg|slack|notion)://[^\s<>\"'\\]+"
+_MEETING_URL_RE = re.compile(_MEETING_SCHEME_PAT, re.IGNORECASE)
+
+
 def extract_meeting_links(
     ev: CalendarEvent,
     include_maps_for_address: bool = False,
@@ -257,11 +391,10 @@ def extract_meeting_links(
             return "Open " + raw_lbl[3:]
         return raw_lbl
 
-    scheme_pat = r"(?:https?|zoommtg|discord|msteams|tg|slack|notion)://[^\s<>\"'\\]+"
     for blob in raw_texts:
         if not blob:
             continue
-        for m in re.finditer(scheme_pat, blob, re.IGNORECASE):
+        for m in _MEETING_URL_RE.finditer(blob):
             url = m.group(0).rstrip(".,);]>")
             if url not in seen_urls:
                 seen_urls.add(url)
@@ -346,6 +479,87 @@ def _unescape_ics(value: str) -> str:
     )
 
 
+_BOILER_HWS = r"(?:[ \t\u00a0\u2007\u202f\u200b\u2060\ufeff]|&nbsp;|&#0*160;|&#[xX]0*[aA]0;)"
+_BOILER_NL = r"(?:\n|\\[nN])"
+_BOILER_OPT_SEP = rf"{_BOILER_HWS}*(?:{_BOILER_NL}{_BOILER_HWS}*)?"
+_BOILER_SEP = rf"(?:{_BOILER_HWS}+{_BOILER_OPT_SEP}|{_BOILER_HWS}*{_BOILER_NL}{_BOILER_HWS}*)"
+_BOILER_GT = r"(?:>|›|＞|&gt;|&#0*62;|&#[xX]0*3[eE];)"
+_BOILER_BREADCRUMB = (
+    rf"(?:{_BOILER_OPT_SEP}{_BOILER_GT}{_BOILER_OPT_SEP}(?:(?!\\[nN])[^\n])+?\.?|\.?)"
+)
+_BOILER_LINE_START = rf"(?:^|(?<=\n)|(?<=\\[nN])){_BOILER_HWS}*"
+_BOILER_LINE_END = rf"{_BOILER_HWS}*(?:{_BOILER_NL}|$)"
+
+_GCAL_BOILERPLATE_RE = re.compile(
+    rf"{_BOILER_LINE_START}(?:"
+    # Vietnamese: "Để ẩn (các) ngày lễ (kỷ niệm) (này) / sự kiện này ..., hãy chuyển đến phần Cài đặt Lịch Google > ..."
+    rf"để{_BOILER_SEP}ẩn{_BOILER_SEP}"
+    rf"(?:các{_BOILER_SEP})?"
+    rf"(?:ngày{_BOILER_SEP}(?:lễ(?:{_BOILER_SEP}kỷ{_BOILER_SEP}niệm)?|kỷ{_BOILER_SEP}niệm)(?:{_BOILER_SEP}này)?|sự{_BOILER_SEP}kiện{_BOILER_SEP}này|thông{_BOILER_SEP}tin{_BOILER_SEP}này|lịch{_BOILER_SEP}này)"
+    rf"(?:{_BOILER_SEP}trong{_BOILER_SEP}(?:lịch{_BOILER_SEP}google|google{_BOILER_SEP}calendar))?"
+    rf"{_BOILER_HWS}*,?"
+    rf"(?:{_BOILER_SEP}hãy)?"
+    rf"(?:{_BOILER_SEP}(?:chuyển{_BOILER_SEP}đến|vào|đi{_BOILER_SEP}đến|mở|truy{_BOILER_SEP}cập))?"
+    rf"(?:{_BOILER_SEP}(?:phần|mục|trang))?"
+    rf"{_BOILER_SEP}(?:cài{_BOILER_SEP}đặt{_BOILER_SEP}(?:của{_BOILER_SEP})?(?:lịch{_BOILER_SEP}google|google{_BOILER_SEP}calendar)|(?:lịch{_BOILER_SEP}google|google{_BOILER_SEP}calendar){_BOILER_SEP}settings)"
+    rf"{_BOILER_BREADCRUMB}"
+    rf"|"
+    # English: "To hide observances / holidays / these events, go to Google Calendar Settings > ..."
+    rf"to{_BOILER_SEP}hide{_BOILER_SEP}"
+    rf"(?:these{_BOILER_SEP}|this{_BOILER_SEP})?"
+    rf"(?:observances?|public{_BOILER_SEP}holidays?|national{_BOILER_SEP}holidays?|regional{_BOILER_SEP}holidays?|religious{_BOILER_SEP}holidays?|special{_BOILER_SEP}events?|holidays?|events?|calendar)"
+    rf"(?:{_BOILER_SEP}in{_BOILER_SEP}google{_BOILER_SEP}calendar)?"
+    rf"{_BOILER_HWS}*,?"
+    rf"(?:{_BOILER_SEP}please)?"
+    rf"{_BOILER_SEP}go{_BOILER_SEP}to"
+    rf"(?:{_BOILER_SEP}the)?"
+    rf"{_BOILER_SEP}(?:google{_BOILER_SEP}calendar{_BOILER_SEP}settings|settings{_BOILER_SEP}(?:in|of){_BOILER_SEP}google{_BOILER_SEP}calendar)"
+    rf"{_BOILER_BREADCRUMB}"
+    rf"){_BOILER_LINE_END}",
+    re.IGNORECASE,
+)
+
+_BLANK_LINE_RE = re.compile(rf"^{_BOILER_HWS}*$")
+
+
+def _cleanup_blank_lines(text: str) -> str:
+    """Trim leading/trailing blank lines and collapse consecutive blank lines to one."""
+    out: list[str] = []
+    prev_blank = True  # suppresses leading blank lines
+    for line in text.split("\n"):
+        if _BLANK_LINE_RE.match(line):
+            if not prev_blank:
+                out.append("")
+                prev_blank = True
+        else:
+            out.append(line)
+            prev_blank = False
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out).strip()
+
+
+def clean_event_description(raw: str) -> str:
+    """Strip Google Calendar auto-generated holiday/observance boilerplate descriptions.
+
+    Handles Vietnamese and English variants (including multi-line wraps, HTML-escaped
+    ``&gt;``/``&nbsp;``, non-breaking spaces, ``\\r\\n``, and literal ``\\n``) while
+    preserving any real user-written notes.
+    """
+    if not raw:
+        return ""
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+    nfc = unicodedata.normalize("NFC", text)
+    if not _GCAL_BOILERPLATE_RE.search(nfc):
+        return _cleanup_blank_lines(text)
+
+    cleaned = _GCAL_BOILERPLATE_RE.sub("", nfc)
+    # Remove dangling literal \n separators left at edges or doubled around removed boilerplate.
+    cleaned = re.sub(r"^(?:\\[nN])+|(?:\\[nN])+$", "", cleaned)
+    cleaned = re.sub(r"(?:\\[nN]){3,}", r"\\n\\n", cleaned)
+    return _cleanup_blank_lines(cleaned)
+
+
 def _parse_ics_datetime(raw_val: str, params: dict[str, str], default_tz) -> tuple[datetime, bool]:
     val = raw_val.strip()
     is_date_only = params.get("VALUE") == "DATE" or (len(val) == 8 and val.isdigit())
@@ -411,6 +625,13 @@ def _parse_raw_events(ics_text: str, default_tz) -> list[dict]:
             continue
         if upper == "END:VEVENT":
             if cur is not None and "dtstart" in cur:
+                raw_desc = cur.get("description", "")
+                if raw_desc:
+                    if not cur.get("conference_url"):
+                        m_url = _MEETING_URL_RE.search(raw_desc)
+                        if m_url:
+                            cur["conference_url"] = m_url.group(0).rstrip(".,);]>")
+                    cur["description"] = clean_event_description(raw_desc)
                 events.append(cur)
             cur = None
             continue
@@ -453,6 +674,12 @@ def _parse_raw_events(ics_text: str, default_tz) -> list[dict]:
                 if item.strip():
                     dt, _ = _parse_ics_datetime(item, params, default_tz)
                     cur["exdates"].append(dt)
+        elif name == "X-DESK-WIDGET-SOURCE-KIND":
+            cur["source_kind"] = val.strip().lower()
+        elif name == "X-DESK-WIDGET-SOURCE-ID":
+            cur["source_id"] = val.strip()
+        elif name == "X-DESK-WIDGET-SOURCE-COLOR":
+            cur["source_color"] = val.strip()
 
     return events
 
@@ -464,6 +691,9 @@ def _expand_events(
     now: datetime,
     default_tz,
     calendar_name: str = "",
+    source_id: str = "",
+    source_color: str = "",
+    source_kind: str = "ics",
 ) -> list[CalendarEvent]:
     overrides: dict[str, set[datetime]] = {}
     for ev in raw_events:
@@ -527,6 +757,10 @@ def _expand_events(
             is_ongoing = (not is_all_day) and (occ_start <= now < occ_end)
             is_done = (not is_all_day) and (occ_end <= now)
             is_rec = bool(ev.get("rrule") or "recurrence_id" in ev)
+            ev_source_kind = str(ev.get("source_kind") or source_kind or "ics").strip().lower()
+            ev_source_id = str(ev.get("source_id") or source_id or "").strip()
+            ev_raw_color = str(ev.get("source_color") or source_color or "").strip()
+            ev_source_color = normalize_color_hex(ev_raw_color, "") if ev_raw_color else ""
             expanded.append(
                 CalendarEvent(
                     title=title,
@@ -541,6 +775,9 @@ def _expand_events(
                     conference_url=conference_url,
                     uid=uid,
                     is_recurring=is_rec,
+                    source_id=ev_source_id,
+                    source_color=ev_source_color,
+                    source_kind=ev_source_kind,
                 )
             )
 
@@ -550,7 +787,8 @@ def _expand_events(
 def event_occurrence_key(ev: CalendarEvent) -> str:
     """Stable key identifying a specific occurrence (distinguishes recurring days)."""
     ident = (ev.uid or ev.title or "").strip()
-    return f"{ev.calendar_name}|{ident}|{ev.start.isoformat()}"
+    src = (ev.source_id or ev.calendar_name or "").strip()
+    return f"{src}|{ident}|{ev.start.isoformat()}"
 
 
 def find_due_reminders(
@@ -559,7 +797,12 @@ def find_due_reminders(
     minutes_before: int = 15,
     notified_keys: set[str] | None = None,
 ) -> list[tuple[str, CalendarEvent, int]]:
-    """Return un-notified timed events starting within minutes_before (supports recurring & one-off)."""
+    """Return un-notified timed ICS events starting within minutes_before.
+
+    Events with ``source_kind == "local"`` (or ``source_id == LOCAL_CALENDAR_ID``)
+    are always skipped here because local reminders are governed exclusively by
+    ``find_due_local_reminders`` (including when notifications are disabled).
+    """
     lead_mins = max(0, min(240, int(minutes_before)))
     upper_secs = max(30, lead_mins * 60)
     seen = notified_keys or set()
@@ -567,6 +810,8 @@ def find_due_reminders(
 
     for ev in events:
         if ev.is_all_day or ev.is_done:
+            continue
+        if ev.source_kind == "local" or ev.source_id == LOCAL_CALENDAR_ID:
             continue
         start_dt = ev.start
         cmp_now = now
@@ -642,9 +887,16 @@ def _parse_local_event_item(item: dict, default_tz) -> dict | None:
     return raw_ev
 
 
-def local_events_to_ics(local_events: list[dict], tz_name: str = "Asia/Ho_Chi_Minh") -> str:
+def local_events_to_ics(
+    local_events: list[dict],
+    tz_name: str = "Asia/Ho_Chi_Minh",
+    source_id: str = LOCAL_CALENDAR_ID,
+    source_color: str = "",
+) -> str:
     """Serialize user's local_events list into a valid VCALENDAR ICS string."""
     default_tz = _get_tz(tz_name)
+    norm_color = normalize_color_hex(source_color, "") if str(source_color or "").strip() else ""
+    sid = str(source_id or LOCAL_CALENDAR_ID).strip() or LOCAL_CALENDAR_ID
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//hhuuphucc//desk-widget//EN"]
     count = 0
     for item in local_events or []:
@@ -667,6 +919,10 @@ def local_events_to_ics(local_events: list[dict], tz_name: str = "Asia/Ho_Chi_Mi
             lines.append(f"LOCATION:{_escape_ics(raw_ev['location'])}")
         if raw_ev.get("description"):
             lines.append(f"DESCRIPTION:{_escape_ics(raw_ev['description'])}")
+        lines.append("X-DESK-WIDGET-SOURCE-KIND:local")
+        lines.append(f"X-DESK-WIDGET-SOURCE-ID:{_escape_ics(sid)}")
+        if norm_color:
+            lines.append(f"X-DESK-WIDGET-SOURCE-COLOR:{norm_color}")
         lines.append("END:VEVENT")
     if count == 0:
         return ""
@@ -679,6 +935,7 @@ def find_due_local_reminders(
     now: datetime,
     tz_name: str = "Asia/Ho_Chi_Minh",
     notified_keys: set[str] | None = None,
+    local_color: str = "",
 ) -> list[tuple[str, CalendarEvent, int]]:
     """Evaluate custom local events with per-event lead time (minutes/hours/days/weeks at HH:MM)."""
     default_tz = _get_tz(tz_name)
@@ -729,7 +986,18 @@ def find_due_local_reminders(
 
         win_start = cmp_now - timedelta(days=1)
         win_end = cmp_now + timedelta(days=max_look)
-        occs = _expand_events([raw_ev], win_start, win_end, cmp_now, default_tz, calendar_name="")
+        norm_local_color = normalize_color_hex(local_color, "") if str(local_color or "").strip() else ""
+        occs = _expand_events(
+            [raw_ev],
+            win_start,
+            win_end,
+            cmp_now,
+            default_tz,
+            calendar_name="",
+            source_id=LOCAL_CALENDAR_ID,
+            source_color=norm_local_color,
+            source_kind="local",
+        )
 
         for occ in occs:
             for val, unit, at_str in norm_rules:
@@ -783,34 +1051,87 @@ def _index_events_by_date(
     return by_date
 
 
-def _coerce_sources(sources: list[CalendarSource | dict | str]) -> list[CalendarSource]:
+@dataclass
+class _CalendarPayload:
+    name: str
+    text: str
+    source_id: str = ""
+    source_color: str = ""
+    source_kind: str = "ics"
+
+
+def _coerce_sources(
+    sources: list[CalendarSource | dict | str],
+    local_color: str = "",
+) -> list[CalendarSource]:
+    normalized = normalize_calendar_configs(sources, local_color=local_color)
     out: list[CalendarSource] = []
-    for idx, item in enumerate(sources):
-        if isinstance(item, CalendarSource):
-            if item.enabled and item.url.strip():
-                out.append(item)
-        elif isinstance(item, dict):
-            if item.get("enabled", True) and str(item.get("url", "")).strip():
-                out.append(
-                    CalendarSource(
-                        name=str(item.get("name") or f"Lịch {idx + 1}").strip(),
-                        url=str(item.get("url")).strip(),
-                        enabled=True,
-                    )
+    for item in normalized:
+        if item.get("enabled", True) and str(item.get("url") or "").strip():
+            out.append(
+                CalendarSource(
+                    name=str(item.get("name") or "").strip(),
+                    url=str(item.get("url") or "").strip(),
+                    enabled=True,
+                    id=str(item.get("id") or "").strip(),
+                    color=str(item.get("color") or "").strip(),
                 )
-        elif isinstance(item, str) and item.strip():
-            out.append(CalendarSource(name=f"Lịch {idx + 1}", url=item.strip(), enabled=True))
+            )
     return out
 
 
+def _coerce_payload_item(item: str | tuple | dict | _CalendarPayload) -> _CalendarPayload:
+    if isinstance(item, _CalendarPayload):
+        return item
+    if isinstance(item, dict):
+        raw_color = str(item.get("source_color") or item.get("color") or "").strip()
+        return _CalendarPayload(
+            name=str(item.get("name") or item.get("calendar_name") or ""),
+            text=str(item.get("text") or item.get("ics") or ""),
+            source_id=str(item.get("source_id") or item.get("id") or "").strip(),
+            source_color=normalize_color_hex(raw_color, "") if raw_color else "",
+            source_kind=str(item.get("source_kind") or item.get("kind") or "ics").strip().lower() or "ics",
+        )
+    if isinstance(item, tuple):
+        if len(item) >= 5:
+            raw_color = str(item[3] or "").strip()
+            return _CalendarPayload(
+                name=str(item[0] or ""),
+                text=str(item[1] or ""),
+                source_id=str(item[2] or "").strip(),
+                source_color=normalize_color_hex(raw_color, "") if raw_color else "",
+                source_kind=str(item[4] or "ics").strip().lower() or "ics",
+            )
+        if len(item) == 4:
+            raw_color = str(item[3] or "").strip()
+            return _CalendarPayload(
+                name=str(item[0] or ""),
+                text=str(item[1] or ""),
+                source_id=str(item[2] or "").strip(),
+                source_color=normalize_color_hex(raw_color, "") if raw_color else "",
+                source_kind="ics",
+            )
+        if len(item) == 3:
+            return _CalendarPayload(
+                name=str(item[0] or ""),
+                text=str(item[1] or ""),
+                source_id=str(item[2] or "").strip(),
+                source_color="",
+                source_kind="ics",
+            )
+        cal_name, text = item[0], item[1]
+        return _CalendarPayload(name=str(cal_name or ""), text=str(text or ""))
+    return _CalendarPayload(name="", text=str(item or ""))
+
+
 def parse_ics_for_date(
-    ics_contents: list[str | tuple[str, str]],
+    ics_contents: list[str | tuple | dict | _CalendarPayload],
     now: datetime | None = None,
     tz_name: str = "Asia/Ho_Chi_Minh",
     view_year: int | None = None,
     view_month: int | None = None,
 ) -> CalendarSummary:
-    """Parse ICS payloads (either raw text or (name, raw_text)) for today, 30d, and target month."""
+    """Parse ICS payloads (raw text, (name, text), dict, or payload object) for today, 30d, and target month."""
     default_tz = _get_tz(tz_name)
     if now is None:
         now = datetime.now(default_tz)
@@ -838,12 +1159,21 @@ def parse_ics_for_date(
 
     all_events: list[CalendarEvent] = []
     for item in ics_contents:
-        if isinstance(item, tuple):
-            cal_name, text = item
-        else:
-            cal_name, text = "", item
-        raw = _parse_raw_events(text, default_tz)
-        all_events.extend(_expand_events(raw, win_start, win_end, now, default_tz, calendar_name=cal_name))
+        pl = _coerce_payload_item(item)
+        raw = _parse_raw_events(pl.text, default_tz)
+        all_events.extend(
+            _expand_events(
+                raw,
+                win_start,
+                win_end,
+                now,
+                default_tz,
+                calendar_name=pl.name,
+                source_id=pl.source_id,
+                source_color=pl.source_color,
+                source_kind=pl.source_kind,
+            )
+        )
 
     today_list: list[CalendarEvent] = []
     upcoming_list: list[CalendarEvent] = []
@@ -874,11 +1204,26 @@ class CalendarClient:
     """Stateful calendar client caching raw ICS payloads per named calendar source."""
 
     def __init__(self) -> None:
-        self._raw_payloads: list[tuple[str, str]] = []
-        self._local_payload: tuple[str, str] | None = None
+        self._raw_payloads: list[_CalendarPayload | tuple[str, str]] = []
+        self._local_payload: _CalendarPayload | tuple[str, str] | None = None
+        self._local_color: str = DEFAULT_CALENDAR_COLORS[0]
         self._last_error: str | None = None
         self._has_urls: bool = False
         self._last_synced: datetime | None = None
+
+    def _normalized_local_payload(self) -> _CalendarPayload | None:
+        if self._local_payload is None:
+            return None
+        pl = _coerce_payload_item(self._local_payload)
+        if not pl.text:
+            return None
+        return _CalendarPayload(
+            name=pl.name,
+            text=pl.text,
+            source_id=LOCAL_CALENDAR_ID,
+            source_color=normalize_color_hex(pl.source_color or self._local_color, self._local_color),
+            source_kind="local",
+        )
 
     def fetch(
         self,
@@ -889,22 +1234,42 @@ class CalendarClient:
         timeout: int = 12,
         local_events: list[dict] | None = None,
         local_label: str = "Nhắc riêng",
+        local_color: str = "",
     ) -> CalendarSummary:
         default_tz = _get_tz(tz_name)
         now = datetime.now(default_tz)
-        active = _coerce_sources(sources)
+        if str(local_color or "").strip():
+            self._local_color = normalize_color_hex(local_color, self._local_color)
+        active = _coerce_sources(sources, local_color=local_color)
         self._has_urls = bool(active)
 
-        local_ics = local_events_to_ics(local_events or [], tz_name=tz_name)
-        self._local_payload = (local_label, local_ics) if local_ics else None
+        local_ics = local_events_to_ics(
+            local_events or [],
+            tz_name=tz_name,
+            source_id=LOCAL_CALENDAR_ID,
+            source_color=self._local_color,
+        )
+        self._local_payload = (
+            _CalendarPayload(
+                name=local_label,
+                text=local_ics,
+                source_id=LOCAL_CALENDAR_ID,
+                source_color=self._local_color,
+                source_kind="local",
+            )
+            if local_ics
+            else None
+        )
+
+        local_pl = self._normalized_local_payload()
 
         if not active:
             self._raw_payloads = []
             self._last_error = None
             self._last_synced = now
-            if self._local_payload is not None:
+            if local_pl is not None:
                 return parse_ics_for_date(
-                    [self._local_payload],
+                    [local_pl],
                     now=now,
                     tz_name=tz_name,
                     view_year=view_year,
@@ -918,7 +1283,7 @@ class CalendarClient:
                 last_synced=now,
             )
 
-        payloads: list[tuple[str, str]] = []
+        payloads: list[_CalendarPayload] = []
         errors: list[str] = []
         for src in active:
             raw_url = src.url.strip()
@@ -932,7 +1297,15 @@ class CalendarClient:
             if os.path.exists(raw_url) and os.path.isfile(raw_url):
                 try:
                     with open(raw_url, "r", encoding="utf-8") as f:
-                        payloads.append((src.name, f.read()))
+                        payloads.append(
+                            _CalendarPayload(
+                                name=src.name,
+                                text=f.read(),
+                                source_id=src.id,
+                                source_color=src.color,
+                                source_kind="ics",
+                            )
+                        )
                 except Exception as exc:
                     errors.append(f"[{src.name}] {exc}")
                 continue
@@ -951,17 +1324,25 @@ class CalendarClient:
                     continue
                 resp.raise_for_status()
                 resp.encoding = resp.encoding or "utf-8"
-                payloads.append((src.name, resp.text))
+                payloads.append(
+                    _CalendarPayload(
+                        name=src.name,
+                        text=resp.text,
+                        source_id=src.id,
+                        source_color=src.color,
+                        source_kind="ics",
+                    )
+                )
             except Exception as exc:
                 errors.append(f"[{src.name}] {exc}")
 
         self._last_synced = now
         if not payloads:
             self._last_error = errors[0] if errors else "Không tải được lịch"
-            if self._raw_payloads or self._local_payload is not None:
-                merged = list(self._raw_payloads)
-                if self._local_payload is not None:
-                    merged.append(self._local_payload)
+            if self._raw_payloads or local_pl is not None:
+                merged: list[_CalendarPayload | tuple[str, str]] = list(self._raw_payloads)
+                if local_pl is not None:
+                    merged.append(local_pl)
                 summary = parse_ics_for_date(
                     merged,
                     now=now,
@@ -980,11 +1361,11 @@ class CalendarClient:
                 last_synced=now,
             )
 
-        self._raw_payloads = payloads
+        self._raw_payloads = list(payloads)
         self._last_error = errors[0] if errors else None
         merged = list(payloads)
-        if self._local_payload is not None:
-            merged.append(self._local_payload)
+        if local_pl is not None:
+            merged.append(local_pl)
         summary = parse_ics_for_date(
             merged,
             now=now,
@@ -1003,7 +1384,8 @@ class CalendarClient:
     ) -> CalendarSummary:
         default_tz = _get_tz(tz_name)
         now = datetime.now(default_tz)
-        if not self._has_urls and self._local_payload is None:
+        local_pl = self._normalized_local_payload()
+        if not self._has_urls and local_pl is None:
             return CalendarSummary(
                 events_today=[],
                 upcoming_events=[],
@@ -1011,7 +1393,7 @@ class CalendarClient:
                 has_urls=False,
                 last_synced=now,
             )
-        if not self._raw_payloads and self._local_payload is None:
+        if not self._raw_payloads and local_pl is None:
             return CalendarSummary(
                 events_today=[],
                 upcoming_events=[],
@@ -1020,9 +1402,9 @@ class CalendarClient:
                 error=self._last_error,
                 last_synced=now,
             )
-        merged = list(self._raw_payloads)
-        if self._local_payload is not None:
-            merged.append(self._local_payload)
+        merged: list[_CalendarPayload | tuple[str, str]] = list(self._raw_payloads)
+        if local_pl is not None:
+            merged.append(local_pl)
         summary = parse_ics_for_date(
             merged,
             now=now,

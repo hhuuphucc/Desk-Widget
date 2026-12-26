@@ -6,69 +6,93 @@
 
 ## English
 
-Comprehensive guide covering location/IP detection, timezones, weather, Google Calendar `.ics`, real-time hardware monitoring, accounts/privacy, and Windows/macOS behavior.
+Comprehensive Windows guide covering visual styles (`Aqua Splash` / **PANTONE 14-4812 TCX `#85CED1`**), location/IP detection, day/night weather & WAQI token storage, Vietnamese lunar calendar & source colors, in-process thermal/network sampling & 60s sparkline, lock position & edge snap, and Win32 system tray.
 
 ### 1. Travelling Anywhere in the World (`Auto-detect via IP`)
 
 When **`Auto-detect location & calendar timezone via IP`** is enabled in **Settings**:
 
-- Whenever you connect to Wi-Fi or a new network in another province, state, or country — once the default `15`-minute cache expires or when you click **Refresh now** — the widget re-queries public IP geolocation (`ipwho.is`, with `ip-api.com` as fallback) to update:
-  - **City / Region** name shown on the weather header
-  - **`Lat/Lon`** coordinates and 7-day forecast (via **Open-Meteo** global data)
-  - **Clock & Calendar Timezone** (combining `timezone="auto"` from Open-Meteo and the IP geolocation timezone)
-- **Two normal IP-geolocation exceptions (PCs & Macs have no GPS):**
-  1. **Mobile 4G/5G hotspots or regional ISPs:** Network carriers often route traffic through a central gateway in a larger nearby city, so IP geolocation may report that gateway city instead of your exact district/town.
-  2. **VPN / Proxy active:** If you use a VPN connected to another region/country, the widget sees the VPN exit server's IP and shows that server's city, weather, and timezone.
+- Whenever you connect to Wi-Fi or a new network — once the default `15`-minute cache expires or when you click **Refresh now** — the widget re-queries public IP geolocation (`ipwho.is`, fallback `ip-api.com`) to update **City/Region**, **`Lat/Lon`**, 7-day forecast (via **Open-Meteo**), and **Clock & Calendar Timezone**.
+- **Two normal IP-geolocation exceptions:** (1) **Mobile 4G/5G / regional ISPs** may report a central gateway city; (2) **VPN / Proxy** reports the VPN exit server's city, weather, and timezone.
 
 ### 2. Pinning Any City, Province, or State Manually
 
-1. Open **Settings** (double-click any empty area on the widget or **Right-click → `Settings...`**).
-2. **Uncheck** `Auto-detect location & timezone via IP` — this unlocks `City`, `Find coordinates`, `Lat/Lon`, and the scrollable **34-zone `Timezone`** dropdown.
-3. Enter a place name and press **`Enter`** or click **`Find coordinates`** (uses Open-Meteo's global Geocoding API).
-- **Important tips:**
-  - `Find coordinates` picks the **first popular match** (`count=1`) and automatically fills **`City`**, **`Lat/Lon`**, and **`Timezone`** together. Ambiguous or accented local names may match a different town; use clear international spelling (e.g., `San Jose`, `Tokyo`, `Da Lat`, `New York`) or type exact **`Lat/Lon`** numbers manually.
-  - You can also adjust the **`Timezone`** dropdown independently using the scrollable list of **34 world zones (`UTC-11:00` → `UTC+14:00`)**.
+1. Open **Settings** (double-click empty area or **Right-click / Tray → `Settings...`**).
+2. **Uncheck** `Auto-detect location & timezone via IP` to unlock `City`, `Find coordinates`, `Lat/Lon`, and the scrollable **34-zone `Timezone`** dropdown.
+3. Enter a place name and press **`Enter`** or click **`Find coordinates`** (Open-Meteo Geocoding API, first popular match `count=1`; use clear spelling or type exact `Lat/Lon` for ambiguous names).
 
-### 3. Weather & `°C` / `°F` Notes
+### 3. Weather, Day/Night Icons, Optional WAQI & Alert Badge Rules
 
-- Click directly on the temperature readout next to `SYSTEM` to switch between **`°C`** and **`°F`** instantly without opening Settings.
-- Forecasts use **Open-Meteo** (no API key required) and cache for `15` minutes by default. If your PC/Mac is offline, weather shows `Chờ mạng` or retains the last cached reading when available.
+- **Day/Night Icons & Sunrise/Sunset Row:**
+  - `is_day` (current/hourly) and `sunrise`/`sunset` (daily) are requested directly from Open-Meteo Forecast using the **forecast location's date and timezone**, independent of your selected UI Light/Dark theme.
+  - Nighttime WMO 0–1 uses `moon`; WMO 2 uses `partly_night` on the widget face, popup hero icon, and hourly strip. Weekday summary tiles keep daytime representative icons.
+  - The weather popup shows a stable row (e.g., `Rise 06:15 · Set 17:32`). If API fields are missing, it falls back to cached `renderer.sun_times`. Polar/missing sun times are handled cleanly, and valid `0` values are distinguished from missing data.
+- **Parallel Fetch (`max_workers=3`):**
+  - Fresh weather fetches run Forecast and Air Quality concurrently (2 default requests) plus at most 1 WAQI request when enabled, with separate connect (`4s`), read (`6–8s`), and overall (`10s`) deadlines. One slow or failing source never discards valid data from another, and stale results after city/token/WAQI changes are ignored.
+- **Optional WAQI Station Token & Secret Storage:**
+  - **Open-Meteo CAMS** is always the default.
+  - In **Settings → Weather & System**, the WAQI token field is masked and accompanied by an **`(i)`** info button and **Clear**.
+  - **Storage priority:** (1) **Windows DPAPI** encrypted file at `%LOCALAPPDATA%\desk-widget\.waqi_secret.bin`, or (2) **session-only memory fallback** clearly labeled in the UI if DPAPI is unavailable. `weather.waqi_token` is **never** written in plaintext to `config.json` or included in `config.example.json`.
+  - Requests go over HTTPS only; raw URLs containing tokens or raw exceptions are never displayed. Clearing the token immediately disables WAQI usage.
+- **WAQI Freshness & Factual Attribution (No Fabricated `%` Claims):**
+  - Station readings strictly older than **`3.0 hours`** (or **`>15 min`** in the future) are rejected as stale.
+  - **No fabricated accuracy percentages** are shown. When active, WAQI displays `WAQI`, station provider/agency, station name, measurement timestamp, and `haversine_km` distance (not claiming "nearest station"). Default CAMS displays `Open-Meteo CAMS (~11 km / ~40 km grid)` and grid distance. Hourly curves and forecasts remain CAMS-sourced; station AQI is never converted into µg/m³ pollutant values.
+- **Single Prioritized AQI / UV Badge:**
+  - At most **one** badge appears on the widget face when current valid **US AQI ≥ 101** or **UV ≥ 6.0**.
+  - When both exceed thresholds, display priority counts how many severity milestones each has crossed: **US AQI (`101, 151, 201, 301`)** vs **UV (`6, 8, 11`)**. Higher count wins; **ties go to AQI** (e.g., AQI `135` [1] & UV `8.2` [2] → **UV**; AQI `165` [2] & UV `8.2` [2] → **AQI**). Both alerts remain visible inside the popup. Clicking the badge opens today directly at `us_aqi` or `uv` via `initial_metric`.
+- Click the temperature readout next to `SYSTEM` anytime to toggle **`°C` ↔ `°F`**.
 
-### 4. Google Calendar (`.ics`) & Month Grid Notes
+### 4. Vietnamese Lunar Calendar, Stable Calendar IDs & Colors
 
-- **Supported sources:** Secret iCal URLs, public `.ics` links, Google Calendar `/embed?src=...` links (auto-converted to `/public/basic.ics`), `webcal://` links, and local `.ics` file paths.
-- **Avoid masked bullets (`••••`):** Always click the **eye icon** or **Copy button** beside **Secret address in iCal format** in Google Calendar — Settings automatically rejects links containing `•`.
-- **Cache & instant refresh:** Calendar data is cached for `15` minutes (`cache_minutes`); click **Right-click → `Refresh now`** whenever you want newly added meetings to show up immediately.
-- **Month switching `<` / `>`:** Navigating months in the `TODAY` mini-calendar recalculates instantly from the in-memory `.ics` payload cache (fast, zero extra network calls), including recurring events (`RRULE`) and all-day events.
-- **1-click popup links:** Clicking a day cell or truncated event row detects links inside event locations/descriptions — including `Zoom` (even `Meeting ID: ...` text fallback), `Google Meet`, `Teams`, `Discord`, `Zalo`, `Telegram`, `Messenger`, `Slack`, `Lark`, `Gather`, `Google Docs/Sheets/Slides/Forms/Drive`, `Notion`, `Figma`, `Canva`, `Miro`, `GitHub`, `GitLab`, `YouTube`, `Facebook`, and physical street addresses (creates a **Google Maps** search button).
-- **Pre-event Reminders & Custom Local Events:** Supports both automatic reminders for `.ics` timed events (`0–240` min before in **Settings**) and **Custom Reminders / Events** created directly in the app for **any date** (even days without Google Calendar events) — with All-day or timed hours, **Yearly / Monthly / Weekly / Daily / Weekdays / Custom** recurrence, **Location** (with **`Maps`** button + **`(i)`** hint: opens Google Maps to look up & copy an address when blank, opens pasted links directly, or searches typed addresses), and flexible alert lead time (`minutes / hours / days / weeks` before at `HH:MM`). For `.ics` feeds, external all-day entries are skipped intentionally unless added with a custom reminder time.
+- **Algorithm & Scope (`lunar_vi.py`):**
+  - Pure-Python implementation of **Dr. Hồ Ngọc Đức's** astronomical Vietnamese lunar calendar algorithm (*based on Jean Meeus, Astronomical Algorithms*) fixed at **UTC+7 (Hanoi meridian)** regardless of the widget's currently viewed calendar timezone.
+  - Target supported range: **1800-01-01 to 2199-12-31**. Dates outside this range safely display Solar dates and events without raising errors.
+  - **Verified sample coverage:** Tested against 18 published Vietnamese *Tết Nguyên Đán* reference dates (1800–2100, including Vietnam-vs-China UTC+7 divergence years 1985, 2007, 2030), leap months (including 1984 having no leap month in UTC+7, plus 2020/2023/2025/2028/2033), 29/30-day month boundaries, year boundaries, and out-of-range dates.
+  - **Pre-1968 caveat:** Official historical Vietnamese calendars before 1968 occasionally referenced other meridians (e.g., UTC+8), which can shift dates by 1 day when a new moon or major solar term falls between 23:00 and 24:00 UTC+7.
+- **Display & Holiday Rules:**
+  - The **month grid shows Solar dates only**. The upgraded **`DialogPalette` Day Detail popup** shows Solar + Vietnamese Lunar date, leap-month marker, Can Chi (year/day), and holidays: *Tết Nguyên Đán* (1/1), *Rằm tháng Giêng* (15/1), *Giỗ Tổ Hùng Vương* (10/3), *Phật Đản* (15/4), *Đoan Ngọ* (5/5), *Vu Lan* (15/7), *Trung Thu* (15/8), *Ông Công Ông Táo* (23/12), plus generic *Mùng 1* / *Rằm*. Specific holidays override *Mùng 1*/*Rằm*. **Leap months show only *Mùng 1* and *Rằm*.**
+- **Stable Source IDs, `#RRGGBB` Colors & 3-Dot Rule:**
+  - Every calendar source carries a stable `id` (e.g., `"cal-personal"`) and `#RRGGBB` `color` across `CalendarSource`, `CalendarEvent`, config, ICS cache, and month navigation. Personal reminders use reserved `id="local"` and `local_calendar_color`.
+  - Legacy configs (`ical_urls`, name/URL pairs without IDs/colors) migrate automatically with default palette colors assigned in order. Changing names, duplicating calendar names, switching language, or changing theme preserves your chosen color.
+  - Each month cell shows up to **3 distinct borderless circular source dots** (enabled sources in config order, then personal reminders) with automatic contrast adjustment across all 6 styles including **`Aqua Splash` (`#85CED1`)** and custom backgrounds. **ESL export strictly keeps the 3-color E-Ink palette**.
+- **Day Detail Popup, `+ Add reminder` & Deduplication:**
+  - Upgraded to `DialogPalette` with a pill **`+ Add reminder`** button calling the shared event editor and single reload path (no double redraw; Cancel leaves data untouched). Generic `.ics` reminders suppress duplicate notifications for personal events that already have custom reminder rules or muted alerts.
 
-### 5. Real-Time System Monitor (`RAM / CPU / GPU & Temperature`)
+### 5. Real-Time System Monitor, Network Speed & 60s Sparkline
 
-- **Very light background footprint:** Updating every `2 seconds` repaints only the `SYSTEM` quadrant (`patch_widget_system_stats`), using roughly **`~0.1%–0.2%` steady CPU** and `0%` GPU.
-- **Accurate `CPU` popup ranking:** Clicking `CPU` runs `top_cpu_processes` over a `1.5s` window and subtracts the profiler's own `psutil` scan overhead from `[Widget]`, so `[Widget]` reports its true idle CPU (`< 0.1%`) rather than spiking from the scan itself.
-- **Windows `svchost.exe (N)` & `MemCompression`:** Detail popups group processes by executable name. `svchost.exe (N)` is normal Windows service host processes (`N` instances grouped), and `MemCompression` is Windows compressing standby memory pages in RAM instead of swapping to disk — neither is a widget bug.
-- **GPU & Temperature differences by hardware:**
-  - **Windows + NVIDIA GPU:** Reads GPU %, VRAM `GB`, and GPU temp directly via `nvml.dll` (zero background console spawn; `nvidia-smi` fallback).
-  - **Windows Intel/AMD iGPU only (no NVIDIA):** GPU `%` and VRAM may remain at `0%` / `0.0/0.0G` because NVML is NVIDIA-specific, while RAM, CPU, and CPU/thermal zone temp still update normally.
-  - **macOS (Apple Silicon M1–M4 & Intel):** Reads GPU utilization via throttled `ioreg IOAccelerator` (unified Apple Silicon memory does not report separate VRAM capacity in GB). CPU temperature relies on `IOHWSensor` (mostly Intel) unless you install a rootless sensor CLI such as `brew install smctemp` or `brew install osx-cpu-temp`.
+- **4-Row `SYSTEM` Card (`RAM / CPU / GPU / NET`):** Keeps the clickable temperature readout and lightweight partial repainting (`patch_widget_system_stats`).
+- **In-Process Thermal & Zero-Subprocess Network Speed (`system_client.py`):**
+  - Reads thermal zone temperature in-process via Windows **PDH (`pdh.dll` via `ctypes`, `PdhAddEnglishCounterW`)** at ~0.25 ms/read with zero subprocess spawning or handle churn (throttled `typeperf` fallback only if PDH is unavailable).
+  - Uses `psutil.net_io_counters()` + `time.monotonic()` to compute exact byte deltas over elapsed seconds (**no subprocess spawning**).
+  - Measures **total machine network traffic** (not per-app usage).
+  - Displays decimal **SI units** (`KB/s = 1,000 B/s`, auto-scaling to `MB/s`). Values **`< 1 KB/s`** display as `0` and use the same quantization in `_stats_sig` to avoid jitter repaints, while keeping raw `net_down_bytes_per_sec` / `net_up_bytes_per_sec` for calculations.
+  - Gracefully handles first sample, counter reset/decrease, missing network interface, invalid elapsed interval, and wake-from-sleep gaps.
+- **Single Periodic Sampler & 60s Sparkline (`system_chart.py`):**
+  - One periodic sampler maintains a bounded 60-second `deque` (~30 samples at 2s interval; scales naturally with other intervals, storing unchanged readings too).
+  - All 4 popups (`RAM`, `CPU`, `GPU`, `NET`) use `DialogPalette`. Clicking **`60s Chart`** next to **Refresh** toggles a **2× supersampled** smooth gradient sparkline refreshed every **2 seconds** (chart only — does **not** re-scan processes).
+  - **Hidden by default.** Shows current, average, and peak of valid samples, distinguishes Download/Upload curves by color & label, and renders honest gaps / missing-GPU notices without inventing data. Timers cancel automatically on collapse, popup switch, hide, or quit.
+- **Hardware Notes:**
+  - **Windows + NVIDIA GPU:** Direct `nvml.dll` (throttled `nvidia-smi` fallback every 15s) for GPU %, VRAM, and temp.
+  - **Windows Intel/AMD iGPU only:** GPU % and VRAM may stay `0%` / `0.0/0.0G` because NVML is NVIDIA-specific.
+  - `svchost.exe (N)` and `MemCompression` on Windows are normal OS processes/memory compression.
 
-### 6. Interactions, Single-Instance, Settings & Layout Notes
+### 6. Lock Position & Multi-Monitor Edge Snap
 
-- **Single-instance safety:** Opening the app a second time automatically closes the previous `widget.pid` instance so you never get duplicate overlapping widgets.
-- **Z-order (`Always on top` vs `Send behind`):** On Windows, fullscreen apps (games, fullscreen video, slides) keep focus naturally and `Send behind` pushes the widget cleanly to desktop level; macOS toggles `-topmost` / `lower()` cleanly.
-- **5-Tab Settings, Sunrise/Sunset `auto` Mode & Custom Wallpaper Protection:** Switching between the **6 visual styles** or **Light/Dark** modes updates both the widget and the Settings window immediately in-place without flickering/reopening; **`auto` theme** follows local sunrise and sunset for your configured location & timezone (with automatic DST switching) and **`(i)`** popovers explain key options inline. Custom backgrounds support live drag/zoom framing, **Original / Negative** tone, and **Background Strength (`15%–100%`, default `55%`)** with an automatic translucent readability scrim behind text regions.
-- **macOS right-click & scrolling:** Supports two-finger tap (`Button-2`), `Control + Click`, and standard right-click (`Button-3`), plus normalized cross-platform mousewheel scrolling (`mousewheel_units`) in long lists.
+- **`lock_position` (default `false`):** Toggle anytime from the **System Tray**, **right-click menu**, or **Settings → Weather & System**. Applies and saves **immediately**, synced across all checkboxes (even while Settings is open). **Cancelling** other Settings edits does **not** revert lock state. Locking blocks dragging and saving coordinates while keeping double-click Settings, right-click, and all hit regions active.
+- **`edge_snap` (default `true`, applies on Save):** Snaps to monitor work-area edges/corners within **`16 px`** (`rcWork` via Win32 `ctypes` `MonitorFromWindow` / `GetMonitorInfoW`). Supports multi-monitor dragging across boundaries, negative coordinates, mixed DPI, and taskbars on any edge. Startup, resize, and monitor-disconnect events clamp the widget and popups back inside visible space even when locked or when snapping is disabled.
 
-### 7. Storage, Updates, First-Run Warnings & License
+### 7. Windows System Tray, Hidden Mode & Safe Lifecycle
 
-- **No Login Required:** All features (Calendars, Weather, 6 Styles, Themes, Custom Backgrounds, Circular Logos, Updates) work immediately out of the box without any account or login gate.
-- **Where personal data is stored:** Your `config.json`, custom backgrounds/icons, and `widget.pid` are stored locally on your machine outside the app binary in `%APPDATA%\desk-widget` (Windows) or `~/Library/Application Support/desk-widget` (macOS).
-- **First-run OS warnings & Updates:**
-  - **Windows SmartScreen:** Click **More info → Run anyway** on unsigned `.exe`. If Desktop shortcut icons look cached after `App Icon...`, press **`F5`** on the Desktop.
-  - **macOS Gatekeeper:** Move `desk-widget.app` to **Applications**, **Right-click → Open** (or **System Settings → Privacy & Security → Open Anyway**, or `xattr -dr com.apple.quarantine /Applications/desk-widget.app`). Note: macOS `.dmg` releases are built on GitHub Actions CI and verified with mocked unit tests rather than hands-on Mac hardware testing.
-  - **Auto-start & Updates:** Toggle auto-start in **Settings** (manages Windows Startup `.lnk` or macOS `LaunchAgent`). Clicking **Check for updates** checks GitHub Releases (subject to GitHub's public unauthenticated API rate limit if clicked repeatedly) and opens the matching `.exe`, `apple-silicon.dmg`, or `intel.dmg` link in your browser — it never silently overwrites files without confirmation.
-- **License & Copyright:** Open-source under **MIT License** — **`Copyright (c) 2026 hhuuphucc`**. Anyone may use, modify, and redistribute it while keeping the copyright notice and `LICENSE` file.
+- **Windows Win32 Tray (`tray_manager.py`):** Uses `ctypes` `Shell_NotifyIconW`, `CreatePopupMenu`, and `TrackPopupMenu` on a dedicated message thread with a hidden **top-level** window listening for **`TaskbarCreated`** to automatically re-register after Explorer restarts. Commands flow through a thread-safe queue into Tk (`root.after`). If registration fails (`tray_lost`), the widget auto-restores. All Win32 handles (`HMENU`, owned `HICON`, `HWND`, window class) are destroyed on shutdown.
+- **Menu & Hide Behavior:** Bilingual VI/EN menu (`Show/Hide widget`, `Refresh now`, `Settings`, `Lock position`, `Quit`). Left-clicking the tray icon toggles visibility quickly. **Hide** withdraws the window and pauses **all** face repaints (full + partial = **0 repaints while hidden**) while reminders, snooze, and needed background refreshes stay active. Restoring resets sampling baselines, marks a chart gap, and performs one clean redraw. **Hide** is distinct from **Send behind** (desktop z-order).
+- **Safe Instance Replacement & Shutdown:** Replaces only verified older instances matching exact script/EXE path, PID, and creation time — never terminates unrelated processes matching substrings like `widget.py` or `desk-widget`. On quit, cancels late callbacks, closes child popups, deletes tray resources, and removes only its own PID file.
+
+### 8. Storage, Privacy & License
+
+- **Verified on Windows 10/11:** Full unit suites, Windows 125% DPI visual audit, Win32 tray (`Shell_NotifyIconW` + `TaskbarCreated`/`tray_lost`), DPAPI secret storage, multi-monitor `rcWork` snap, and PyInstaller `.exe` build.
+- **Storage & Privacy:** Personal `config.json`, custom images/icons, and `widget.pid` live in `%APPDATA%\desk-widget`. Optional WAQI secret lives in `%LOCALAPPDATA%\desk-widget\.waqi_secret.bin` (Windows DPAPI). No login is required.
+- **First-Run Warnings:** Windows SmartScreen (**More info → Run anyway**).
+- **License:** Open-source under **MIT License** — **`Copyright (c) 2026 hhuuphucc`**.
 
 ---
 
@@ -76,67 +100,70 @@ When **`Auto-detect location & calendar timezone via IP`** is enabled in **Setti
 
 [English](#english) · **Tiếng Việt** · [Quay lại `README.md`](README.md)
 
-Tổng hợp đầy đủ mọi lưu ý thực tế về định vị IP, múi giờ, thời tiết, lịch `.ics`, giám sát phần cứng real-time, tài khoản/bảo mật và khác biệt trên **Windows / macOS**.
+Tổng hợp đầy đủ lưu ý thực tế trên Windows về 6 phong cách giao diện (gồm **`Aqua Splash` — PANTONE 14-4812 TCX `#85CED1`**), định vị IP, thời tiết ngày/đêm & token WAQI DPAPI, lịch âm Việt Nam & màu nguồn, đo nhiệt độ PDH / tốc độ mạng & biểu đồ 60 giây, khóa vị trí & bám cạnh, cùng khay hệ thống Win32.
 
 ### 1. Khi đi sang tỉnh / thành / bang / nước khác (Bật `Tự động theo IP`)
 
-Khi ô **`Tự động cập nhật vị trí & múi giờ lịch theo mạng IP`** được bật trong **Cài đặt**:
+Khi bật **`Tự động cập nhật vị trí & múi giờ lịch theo mạng IP`**, sau khi hết cache `15` phút hoặc khi bấm **`Làm mới ngay`**, widget dò lại `ipwho.is` (dự phòng `ip-api.com`) để cập nhật **Thành phố/Vùng**, **`Lat/Lon`**, dự báo 7 ngày (**Open-Meteo**) và **Múi giờ**. 2 ngoại lệ bình thường: (1) mạng 4G/5G/nhà mạng tỉnh báo trạm tổng; (2) đang bật VPN/Proxy sẽ báo vị trí máy chủ VPN.
 
-- Khi kết nối Wi-Fi / mạng ở nơi mới — sau khi hết chu kỳ cache mặc định **`15` phút** hoặc khi bạn bấm **`Làm mới ngay`** — widget tự dò lại qua `ipwho.is` (dự phòng `ip-api.com`) để cập nhật:
-  - **Tên thành phố / vùng** (`city` / `region`)
-  - **Tọa độ `Lat/Lon`** và dự báo thời tiết 7 ngày (qua dữ liệu toàn cầu **Open-Meteo**)
-  - **Múi giờ đồng hồ & lịch** (kết hợp `timezone="auto"` từ Open-Meteo và múi giờ trả về từ IP)
-- **2 ngoại lệ cần biết (vì định vị bằng IP, máy tính không có GPS):**
-  1. **Mạng 4G/5G hoặc nhà mạng tỉnh:** Đôi khi IP được định tuyến qua trạm tổng ở thành phố lớn lân cận, nên widget có thể hiển thị tên thành phố trung tâm thay vì đúng huyện/tỉnh bạn đang đứng.
-  2. **Đang bật VPN / Proxy:** Nếu bật VPN sang vùng hoặc nước khác, widget sẽ nhận nhầm vị trí, thời tiết và múi giờ của máy chủ VPN đó.
+### 2. Khi muốn cố định bất kỳ thành phố nào trên thế giới
 
-### 2. Khi muốn cố định bất kỳ thành phố / tỉnh / bang nào trên thế giới
+Mở **Cài đặt** → **bỏ tích** `Tự động lấy vị trí & múi giờ theo IP` → nhập tên thành phố, nhấn **`Enter`** hoặc **`Tìm tọa độ`** (`count=1` từ Open-Meteo Geocoding; nên gõ tên quốc tế rõ ràng hoặc tự nhập `Lat/Lon`) hoặc chọn trong **34 múi giờ thế giới**.
 
-1. Mở **Cài đặt** (nhấn đúp vào khoảng trống trên widget hoặc **Chuột phải → `Cài đặt...`**).
-2. **Bỏ tích** `Tự động lấy vị trí & múi giờ theo IP (bỏ chọn để tự sửa)` — toàn bộ mục (`Thành phố`, nút `Tìm tọa độ`, `Vĩ độ`, `Kinh độ`, và menu cuộn `Múi giờ`) sẽ mở khóa để bạn nhập hoặc chọn.
-3. Gõ tên thành phố/bang rồi nhấn **`Enter`** hoặc bấm **`Tìm tọa độ`** (tìm trên dữ liệu toàn cầu của Open-Meteo).
-- **Lưu ý nhỏ để dùng chuẩn:**
-  - Nút **`Tìm tọa độ`** tự điền đồng bộ cả **`Thành phố`**, **`Vĩ độ`**, **`Kinh độ`** và tự chọn đúng **`Múi giờ`** tương ứng (ưu tiên kết quả phổ biến đầu tiên `count=1`; nên gõ tên quốc tế rõ ràng như `San Jose`, `Tokyo`, `Da Lat`, `New York` hoặc nhập tay cặp `Vĩ độ / Kinh độ` nếu cần).
-  - Bạn cũng có thể tự cuộn chọn trong danh sách **34 múi giờ chuẩn trên thế giới (`UTC-11:00` → `UTC+14:00`)** ở ô **`Múi giờ`**.
+### 3. Thời tiết Ngày/Đêm, WAQI tùy chọn & Quy tắc Badge
 
-### 3. Thời tiết & Đổi đơn vị `°C` / `°F`
+- **Icon ngày/đêm & Hàng Mọc/Lặn:**
+  - `is_day` (hiện tại/giờ) và `sunrise`/`sunset` (ngày) lấy trực tiếp trong request Forecast theo **ngày và múi giờ địa điểm dự báo**, độc lập với chế độ sáng/tối bạn chọn.
+  - Ban đêm WMO 0–1 dùng `moon`, WMO 2 dùng `partly_night`. Ô tổng hợp ngày trong tuần giữ biểu tượng đại diện ban ngày.
+  - Popup hiện hàng ổn định (ví dụ `Mọc 06:15 · Lặn 17:32`), tự fallback sang `renderer.sun_times` có cache nếu API thiếu trường. Phân biệt rõ số `0` hợp lệ với thiếu dữ liệu.
+- **Tải song song (`max_workers=3`):** Gọi đồng thời Forecast + Air Quality (2 request mặc định) và thêm tối đa 1 request WAQI nếu bật, có timeout kết nối (`4s`), đọc (`6–8s`) và hạn chờ tổng (`10s`). Một nguồn chậm/lỗi không làm mất dữ liệu hợp lệ của nguồn khác, và kết quả cũ sau khi đổi nơi/token/tắt WAQI bị bỏ qua.
+- **Token WAQI & Windows DPAPI:**
+  - **Open-Meteo CAMS** luôn là mặc định. Tab **Thời tiết & Hệ thống** có ô token bị che, nút **`(i)`** và nút **Xóa**.
+  - Ưu tiên lưu mã hóa bằng **Windows DPAPI** (`%LOCALAPPDATA%\desk-widget\.waqi_secret.bin`), hoặc **chỉ trong phiên** (ghi rõ trên giao diện) khi DPAPI chưa khả dụng. Không bao giờ ghi rõ `waqi_token` vào `config.json` hoặc `config.example.json`. Xóa token sẽ ngừng dùng dữ liệu WAQI ngay.
+- **Ngưỡng độ cũ WAQI & Ghi nguồn thực tế (Không bịa `%` chính xác):**
+  - Số liệu trạm cũ hơn **`3,0 giờ`** (hoặc lệch tương lai `>15 phút`) bị từ chối.
+  - Không gán phần trăm độ chính xác khi thiếu bằng chứng. Khi dùng WAQI, ghi rõ `WAQI`, cơ quan cung cấp, tên trạm, thời điểm đo và khoảng cách `haversine_km` (không cam kết "trạm gần nhất"). Mặc định ghi `Open-Meteo CAMS (lưới ~11 km / ~40 km)` kèm khoảng cách. Chuỗi giờ/dự báo giữ theo CAMS, không đổi AQI trạm thành µg/m³.
+- **Badge ưu tiên duy nhất (AQI / UV):**
+  - Hiện tối đa **1 badge** khi `US AQI ≥ 101` hoặc `UV ≥ 6,0`. Nếu cả hai cùng vượt ngưỡng, đếm số mốc đạt được: **US AQI (`101, 151, 201, 301`)** so với **UV (`6, 8, 11`)**. Điểm cao hơn thắng; **hòa chọn AQI** (ví dụ AQI `135` [1] & UV `8,2` [2] → **UV**; AQI `165` [2] & UV `8,2` [2] → **AQI**). Popup vẫn giữ cả hai cảnh báo. Bấm badge mở thẳng hôm nay tại `us_aqi` hoặc `uv` (`initial_metric`).
+- Bấm dòng nhiệt độ cạnh **`HỆ THỐNG`** để đổi nhanh **`°C` ↔ `°F`**.
 
-- Có thể bấm trực tiếp vào **dòng nhiệt độ cạnh chữ `HỆ THỐNG`** trên card để đổi nhanh **`°C` ↔ `°F`** mà không cần mở Cài đặt.
-- Thời tiết lấy từ **Open-Meteo** (miễn phí, không cần API key) và cache **`15` phút**. Nếu máy mất mạng, widget báo `Chờ mạng` hoặc giữ bản cache gần nhất nếu có sẵn.
+### 4. Lịch âm Việt Nam, ID & Màu lịch bền vững
 
-### 4. Google Calendar (`.ics`) & Lịch tháng
+- **Thuật toán & Phạm vi (`lunar_vi.py`):**
+  - Triển khai thuần Python theo quy tắc thiên văn **Hồ Ngọc Đức** (*dựa trên Jean Meeus, Astronomical Algorithms*) cố định theo **UTC+7 (kinh tuyến Hà Nội)** dù đang xem lịch ở múi giờ khác.
+  - Phạm vi mục tiêu: **1800–2199** (ngoài phạm vi vẫn hiển thị ngày dương và sự kiện bình thường).
+  - **Mức bao phủ kiểm chứng:** Đã đối chiếu 18 ngày Tết Nguyên Đán tham chiếu (1800–2100, gồm các năm lệch VN/TQ do UTC+7 như 1985, 2007, 2030), tháng nhuận (gồm năm 1984 không nhuận theo UTC+7 và các năm 2020/2023/2025/2028/2033), tháng 29/30 ngày, biên năm và ngoài phạm vi.
+  - **Lưu ý trước 1968:** Lịch chính thức trước 1968 đôi khi dùng kinh tuyến khác (như UTC+8), nên có thể lệch 1 ngày nếu điểm sóc/trung khí rơi vào khoảng 23:00–24:00 UTC+7.
+- **Hiển thị & Quy tắc lễ:**
+  - Lưới tháng **chỉ hiện số ngày dương**. Popup ngày (`DialogPalette`) hiện Dương lịch + Âm lịch Việt Nam, tháng nhuận, Can Chi năm/ngày và lễ: *Tết Nguyên Đán* (1/1), *Rằm tháng Giêng* (15/1), *Giỗ Tổ Hùng Vương* (10/3), *Phật Đản* (15/4), *Đoan Ngọ* (5/5), *Vu Lan* (15/7), *Trung Thu* (15/8), *Ông Công Ông Táo* (23/12), cùng *Mùng 1* / *Rằm*. Tên lễ cụ thể ưu tiên hơn *Mùng 1*/*Rằm*. **Tháng nhuận chỉ hiện *Mùng 1* và *Rằm*.**
+- **ID bền vững, Màu `#RRGGBB` & Quy tắc 3 chấm:**
+  - Gắn `id` và màu `#RRGGBB` cho từng nguồn lịch (Nhắc riêng dùng `id="local"` và `local_calendar_color`). Đọc được cấu hình cũ (`ical_urls`, thiếu ID/màu). Đổi tên, trùng tên, đổi ngôn ngữ hoặc đổi chủ đề vẫn giữ nguyên màu.
+  - Ô ngày hiển thị tối đa **3 chấm tròn không viền** của 3 nguồn khác nhau đang bật (theo thứ tự cấu hình rồi đến Nhắc riêng) với tự cân bằng tương phản trên cả 6 giao diện (gồm **`Aqua Splash` `#85CED1`** và ảnh nền tùy chỉnh). **Xuất ESL giữ bảng 3 màu**.
+- **Popup ngày & Chống nhắc trùng:** Nâng cấp `DialogPalette` và nút pill **`+ Thêm nhắc`** dùng chung luồng lưu (không vẽ lại 2 lần, Hủy không đổi dữ liệu). Nhắc chung `.ics` không báo trùng sự kiện cá nhân đã có quy tắc riêng hoặc đã tắt thông báo.
 
-- **Nguồn lịch hỗ trợ:** Link iCal bí mật, link `.ics` công khai, link Google Calendar `/embed?src=...` (tự quy đổi sang `/public/basic.ics`), link `webcal://`, hoặc file `.ics` lưu trên máy.
-- **Tránh copy dấu che `••••`:** Trong Google Calendar, luôn bấm **biểu tượng con mắt (Hiện)** hoặc nút **Sao chép** ở dòng **Địa chỉ bí mật ở định dạng iCal** — app sẽ cảnh báo nếu link chứa ký tự `•`.
-- **Cache & đồng bộ ngay:** Dữ liệu lịch cache mặc định `15` phút; nếu vừa thêm lịch họp mới và muốn hiện ngay, bấm **Chuột phải → `Làm mới ngay`**.
-- **Đổi tháng `<` / `>`:** Bấm chuyển tháng trên lưới `HÔM NAY` xử lý tức thì từ cache `.ics` trong RAM (không phải tải lại mạng), hỗ trợ cả lịch lặp (`RRULE`) và sự kiện cả ngày.
-- **Nút mở nhanh trong popup sự kiện:** Khi bấm vào ngày hoặc sự kiện bị cắt chữ, app tự nhận diện link `Zoom` (kể cả dòng `Meeting ID: ...` không kèm URL), `Meet`, `Teams`, `Discord`, `Zalo`, `Telegram`, `Messenger`, `Slack`, `Lark`, `Gather`, `Google Docs/Sheets/Slides/Forms/Drive`, `Notion`, `Figma`, `Canva`, `Miro`, `GitHub`, `GitLab`, `YouTube`, `Facebook` và địa chỉ vật lý (tự tạo nút **Mở Maps**).
-- **Nhắc nhở & Tự tạo lịch cá nhân:** Hỗ trợ vừa tự nhắc sự kiện `.ics` có giờ cụ thể (`0–240` phút trong **Cài đặt**), vừa tự tạo **Sự kiện / Nhắc lịch cá nhân** cho **bất kỳ ngày nào** (kể cả ngày không có lịch Google) — chọn **Cả ngày** hoặc giờ cụ thể, lặp **Hàng năm / Hàng tháng / Hàng tuần / Hàng ngày / T2–T6 / Tùy chỉnh**, **Thêm vị trí** (kèm nút **`Maps`** & ký hiệu **`(i)`**: mở thẳng Google Maps để tìm và copy dán lại khi ô đang trống, mở trực tiếp link đã dán hoặc tìm địa chỉ đã nhập) và hẹn báo trước theo **phút / giờ / ngày / tuần** (`lúc HH:MM`). Sự kiện cả ngày từ `.ics` ngoài vẫn được bỏ qua mặc định để tránh báo nhầm nửa đêm.
+### 5. Giám sát hệ thống, Tốc độ mạng & Biểu đồ 60 giây
 
-### 5. Giám sát hệ thống Real-time (`RAM / CPU / GPU & Nhiệt độ`)
+- **Thẻ `HỆ THỐNG` 4 dòng (`RAM / CPU / GPU / NET`)** vẫn dùng vá cục bộ nhẹ (`patch_widget_system_stats`).
+- **Nhiệt độ PDH nội tiến trình & tốc độ mạng không subprocess (`system_client.py`):**
+  - Đọc vùng nhiệt qua **Windows PDH (`pdh.dll` qua `ctypes`, `PdhAddEnglishCounterW`)** ~0,25 ms/lần, không spawn subprocess hay rò handle (`typeperf` chỉ làm dự phòng giới hạn 60s nếu PDH lỗi).
+  - Dùng `psutil.net_io_counters()` + `time.monotonic()`, đo **tổng lưu lượng máy** (không suy ra theo từng app), đơn vị **SI thập phân** (`KB/s = 1.000 B/s`, tự đổi `MB/s`). Dưới **`1 KB/s`** hiển thị `0` đồng bộ với `_stats_sig` (giữ giá trị gốc để tính toán). Xử lý an toàn lần đo đầu, bộ đếm giảm, thiếu card mạng, khoảng thời gian lỗi và sau khi máy thức dậy.
+- **Một nguồn lấy mẫu & Biểu đồ 60s (`system_chart.py`):** `deque` giới hạn 60 giây (~30 mẫu ở chu kỳ 2s). Cả 4 popup dùng `DialogPalette`; nút **`Biểu đồ 60s`** ẩn mặc định. Khi mở sẽ vẽ **2×** mượt chuyển sắc, **chỉ cập nhật biểu đồ mỗi 2 giây** (không quét lại tiến trình), hiện hiện tại/trung bình/đỉnh, phân biệt 2 đường mạng bằng màu & nhãn và **không bịa dữ liệu** cho GPU thiếu hoặc khoảng trống chưa đo.
+- **Khác biệt phần cứng:** Windows NVIDIA dùng `nvml.dll` (dự phòng `nvidia-smi` giới hạn 15s); Intel/AMD iGPU có thể giữ `0%` GPU/VRAM. `svchost.exe (N)` và `MemCompression` là cơ chế bình thường của Windows.
 
-- **Chạy nền rất nhẹ:** Cập nhật mỗi `2 giây` chỉ vẽ lại đúng vùng `HỆ THỐNG` (`patch_widget_system_stats`), mức ăn CPU lúc chạy nền chỉ khoảng **`~0.1%–0.2%`** và GPU `0%`.
-- **Số liệu bảng chi tiết `CPU` chính xác:** Khi bấm thanh `CPU`, hàm `top_cpu_processes` đo trong `1.5s` và tự trừ đi chi phí quét `psutil` của chính widget, nên không còn hiện tượng `[Widget]` tự vọt lên ~10–15% khi mở popup.
-- **`svchost.exe (N)` và `MemCompression` trên Windows là gì?** Bảng chi tiết gom nhóm các tiến trình trùng tên: `svchost.exe (N)` là nhóm dịch vụ nền chuẩn của Windows (`N` tiến trình), còn `MemCompression` là cơ chế nén RAM của Windows 10/11 giúp giảm ghi đĩa — cả hai đều bình thường, không phải lỗi rò rỉ từ widget.
-- **Khác biệt phần cứng GPU & Nhiệt độ:**
-  - **Windows dùng card NVIDIA:** Đọc trực tiếp qua `nvml.dll` (không nháy cửa sổ phụ; dự phòng `nvidia-smi`), hiện đủ `% GPU`, `VRAM GB` và nhiệt độ GPU cạnh nhiệt độ CPU.
-  - **Windows chỉ dùng card tích hợp Intel / AMD (không có NVIDIA):** GPU `%` và VRAM sẽ giữ `0%` / `0.0/0.0G` (do NVML chỉ hỗ trợ NVIDIA), còn RAM, CPU và nhiệt độ hệ thống vẫn chạy bình thường.
-  - **macOS (Apple Silicon M1–M4 & Intel):** Đọc GPU qua `ioreg IOAccelerator` có giới hạn nhịp đọc nhẹ (chip Apple Silicon dùng Unified Memory nên không tách riêng dung lượng VRAM kiểu `GB`). Nhiệt độ CPU cần cài thêm công cụ không `sudo` như `brew install smctemp` hoặc `brew install osx-cpu-temp` nếu `IOHWSensor` bị hệ điều hành ẩn.
+### 6. Khóa vị trí & Bám cạnh đa màn hình
 
-### 6. Thao tác cửa sổ, Chống trùng & Cá nhân hóa
+- **`lock_position` (mặc định `false`):** Bật/tắt từ Khay hệ thống, menu chuột phải hoặc Cài đặt; áp dụng và lưu **ngay**, đồng bộ dấu tick mọi nơi (kể cả khi Cài đặt đang mở). **Hủy** các chỉnh sửa khác không đảo khóa. Chỉ chặn kéo di chuyển, giữ nguyên nhấn đúp, chuột phải và vùng bấm.
+- **`edge_snap` (mặc định `true`, áp dụng khi Lưu):** Hút cạnh/góc trong **`16 px`** theo `rcWork` (Win32 `ctypes` `MonitorFromWindow` / `GetMonitorInfoW`), hỗ trợ kéo qua màn hình, tọa độ âm, khác DPI và taskbar mọi cạnh. Khởi động/đổi cỡ/tháo màn hình luôn đưa cửa sổ về vùng nhìn thấy kể cả khi đang khóa.
 
-- **Chế độ đơn tiến trình (`widget.pid`):** Mở lại widget lần nữa sẽ tự đóng tiến trình cũ đang chạy để tránh 2 widget đè lên nhau.
-- **Nổi / Ẩn cửa sổ (`Luôn nổi trên cùng` / `Ẩn ra sau ngay`):** Trên Windows, khi mở app toàn màn hình (xem phim, chơi game, trình chiếu) hoặc bấm `Ẩn ra sau ngay`, widget sẽ lùi gọn xuống nền Desktop; trên macOS app bật/tắt `-topmost` và `lower()` theo quy tắc cửa sổ Cocoa.
-- **Cài đặt 5 tab, Chế độ `auto` theo mặt trời & Ảnh nền cá nhân:** Bấm chọn trong **6 phong cách** hoặc **Sáng/Tối** sẽ đổi màu đồng bộ ngay cả widget lẫn cửa sổ Cài đặt tại chỗ (không nháy tắt/mở); chế độ **`auto`** tự chuyển Sáng/Tối theo giờ mặt trời mọc/lặn tại vị trí & múi giờ đang dùng (tự theo DST) và có các nút **`(i)`** giải thích nhanh. Hộp thoại chỉnh nền hỗ trợ kéo/thu phóng, **Ảnh gốc / Âm bản**, và **Độ rõ nền (`15%–100%`)** kèm lớp mờ giữ chữ dễ đọc.
-- **Chuột phải & cuộn trên macOS:** Hỗ trợ chạm 2 ngón (`Button-2`), `Control + Click`, chuột phải (`Button-3`) và cuộn danh sách mượt trên cả Windows lẫn macOS.
+### 7. Khay hệ thống Windows, Chế độ ẩn & Vòng đời an toàn
 
-### 7. Lưu trữ, Bản quyền, Cảnh báo hệ điều hành & Cập nhật
+- **Windows Win32 (`tray_manager.py`):** `ctypes` `Shell_NotifyIconW`, `CreatePopupMenu`, `TrackPopupMenu`, luồng thông điệp riêng với cửa sổ ẩn cấp cao nhất nhận **`TaskbarCreated`** tự đăng ký lại icon. Lệnh đưa qua hàng đợi về luồng Tk (`root.after`). Nếu `tray_lost`, tự khôi phục cửa sổ. Mọi handle Win32 (`HMENU`, `HICON` tự cấp, `HWND`, class) đều được giải phóng khi thoát.
+- **Menu & Ẩn:** Menu Việt/Anh (`Hiện/Ẩn widget`, `Làm mới ngay`, `Cài đặt`, `Khóa vị trí`, `Thoát`). Bấm trái icon khay để ẩn/hiện nhanh. **Ẩn** chặn cả vá cục bộ lẫn vẽ toàn bộ mặt widget (**0 lượt vẽ khi ẩn**), vẫn giữ nhắc lịch, báo lại và làm mới nền. Khi hiện lại đặt lại mốc đo, đánh dấu khoảng trống và vẽ mới 1 lần.
+- **Thay thế đơn tiến trình an toàn:** Xác minh đúng đường dẫn script/EXE, PID và thời điểm tạo trước khi yêu cầu tự thoát — không dừng nhầm tiến trình chứa chuỗi con `widget.py` hoặc `desk-widget`.
 
-- **Không cần đăng nhập:** Toàn bộ tính năng (thêm lịch `.ics`, thời tiết, 6 giao diện, đổi nền/logo/icon, cập nhật) mở sẵn cho mọi người tải về dùng và tùy biến ngay lập tức.
-- **Nơi lưu dữ liệu cá nhân:** Cấu hình (`config.json`), ảnh nền/icon tùy chỉnh và `widget.pid` lưu hoàn toàn trên máy bạn (tách biệt ngoài file chạy) tại `%APPDATA%\desk-widget` (Windows) hoặc `~/Library/Application Support/desk-widget` (macOS).
-- **Cảnh báo lần đầu, Tự khởi động & Kiểm tra cập nhật:**
-  - **Windows SmartScreen:** Bấm **More info → Run anyway** ở lần mở `.exe` đầu tiên. Sau khi đổi icon app (`Đổi icon app...`), nếu icon ngoài Desktop chưa đổi ngay thì nhấn **`F5`** ngoài Desktop.
-  - **macOS Gatekeeper:** Kéo `desk-widget.app` vào **Applications**, nhấn **Chuột phải → Open** *(hoặc **System Settings → Privacy & Security → Open Anyway**, hay chạy `xattr -dr com.apple.quarantine /Applications/desk-widget.app`)*. *(Bản `.dmg` được GitHub Actions tự build và kiểm tra qua unit test giả lập, chưa test GUI trực tiếp trên máy Mac thật.)*
-  - **Tự khởi động:** Bật/tắt trong **Cài đặt** (quản lý shortcut Startup `.lnk` trên Windows hoặc `LaunchAgent` trên macOS).
-  - **Kiểm tra cập nhật:** Quét GitHub Releases (có thể chạm giới hạn request/giờ của GitHub API công khai nếu bấm liên tục nhiều chục lần) rồi mở đúng link tải `.exe`, `apple-silicon.dmg` hoặc `intel.dmg` trên trình duyệt — không tự ý tải/ghi đè âm thầm.
-- **Bản quyền (`MIT License`):** Giữ dòng **`Copyright (c) 2026 hhuuphucc`** và file `LICENSE` khi sửa đổi hoặc phân phối lại.
+### 8. Lưu trữ, Riêng tư & Bản quyền
+
+- **Xác minh trên Windows 10/11:** Bộ test tự động, kiểm tra DPI 125%, khay Win32 (`Shell_NotifyIconW` + `TaskbarCreated`/`tray_lost`), DPAPI, bám cạnh đa màn hình `rcWork` và đóng gói `.exe` PyInstaller.
+- **Nơi lưu dữ liệu:** `%APPDATA%\desk-widget`. Token WAQI tùy chọn lưu tại `%LOCALAPPDATA%\desk-widget\.waqi_secret.bin` (Windows DPAPI). Không cần đăng nhập.
+- **Cảnh báo OS lần đầu:** Windows SmartScreen (**More info → Run anyway**).
+- **Bản quyền:** **MIT License** — **`Copyright (c) 2026 hhuuphucc`**.
